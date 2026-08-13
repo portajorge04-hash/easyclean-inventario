@@ -1149,9 +1149,20 @@ def avanzar_fase_envasado(sesion_id):
         db.execute("""
             UPDATE envasado_sesiones SET unidades_almacenadas=?, fase_actual='Almacenado', fecha_almacenamiento=? WHERE id=?
         """, (cantidad, ahora, sesion_id))
+
+        # Cierra el ciclo producción -> stock vendible: lo almacenado entra al inventario de producto terminado
+        if cantidad > 0:
+            db.execute("""
+                INSERT INTO movimientos_producto (producto_id, tipo, cantidad, fecha, motivo, referencia, responsable)
+                VALUES (?,?,?,?,?,?,?)
+            """, (sesion['producto_id'], 'Entrada', cantidad, sesion['fecha'], 'Producción',
+                  sesion['codigo_sesion'], session.get('nombre', '')))
+            db.execute("UPDATE productos SET stock_actual = stock_actual + ? WHERE id=?",
+                       (cantidad, sesion['producto_id']))
+
         registrar_log(db, 'Avanzar a Almacenado', 'Envasado',
                       f'{sesion["codigo_sesion"]} — {cantidad} uds almacenadas ({session.get("nombre","")})')
-        flash(f'Fase completada: {cantidad} unidades almacenadas.', 'success')
+        flash(f'Fase completada: {cantidad} unidades almacenadas y acreditadas al stock de producto terminado.', 'success')
     else:
         flash('Esta sesión ya completó todas las fases.', 'info')
         db.close()
@@ -1215,6 +1226,14 @@ def envasado_eliminar(sesion_id):
                    (ce['cantidad_usada'], ce['tipo_empaque_id']))
     db.execute("DELETE FROM envasado_consumo_empaque WHERE envasado_id=?", (sesion_id,))
     db.execute("DELETE FROM envasado_operarios WHERE envasado_id=?", (sesion_id,))
+
+    # Si la sesión ya había llegado a Almacenado, revertir lo acreditado al stock de producto terminado
+    if sesion['fase_actual'] == 'Almacenado' and sesion['unidades_almacenadas']:
+        db.execute("UPDATE productos SET stock_actual = stock_actual - ? WHERE id=?",
+                   (sesion['unidades_almacenadas'], sesion['producto_id']))
+        db.execute("DELETE FROM movimientos_producto WHERE motivo='Producción' AND referencia=?",
+                   (sesion['codigo_sesion'],))
+
     lote_id = sesion['lote_id']
     db.execute("DELETE FROM envasado_sesiones WHERE id=?", (sesion_id,))
 
@@ -1325,6 +1344,87 @@ def nuevo_empaque():
     flash('Empaque agregado.', 'success')
     db.close()
     return redirect(url_for('inventario_empaques'))
+
+# ─── Inventario de Producto Terminado ──────────────────────────────────────────
+
+@app.route('/inventario/productos')
+def inventario_productos():
+    db = get_db()
+    productos = db.execute("SELECT * FROM productos ORDER BY nombre").fetchall()
+    movimientos = db.execute("""
+        SELECT m.*, p.nombre as producto_nombre
+        FROM movimientos_producto m JOIN productos p ON p.id = m.producto_id
+        ORDER BY m.id DESC LIMIT 30
+    """).fetchall()
+    hoy = date.today().isoformat()
+    db.close()
+    return render_template('inventario_productos.html', productos=productos,
+                           movimientos=movimientos, hoy=hoy)
+
+@app.route('/inventario/productos/ajuste', methods=['POST'])
+@admin_required
+def ajuste_producto():
+    db = get_db()
+    prod_id = int(request.form['producto_id'])
+    nuevo_stock = int(request.form['nuevo_stock'])
+    prod = db.execute("SELECT nombre FROM productos WHERE id=?", (prod_id,)).fetchone()
+    db.execute("UPDATE productos SET stock_actual=? WHERE id=?", (nuevo_stock, prod_id))
+    registrar_log(db, 'Ajuste stock producto', 'Inventario Producto', f'{prod["nombre"]} → {nuevo_stock}')
+    db.commit()
+    flash('Stock de producto ajustado correctamente.', 'success')
+    db.close()
+    return redirect(url_for('inventario_productos'))
+
+@app.route('/inventario/productos/entrada', methods=['POST'])
+@admin_required
+def entrada_producto():
+    db = get_db()
+    prod_id = int(request.form['producto_id'])
+    cantidad = int(request.form['cantidad'])
+    db.execute("""
+        INSERT INTO movimientos_producto (producto_id, tipo, cantidad, fecha, motivo, referencia, responsable, observaciones)
+        VALUES (?,?,?,?,?,?,?,?)
+    """, (prod_id, 'Entrada', cantidad,
+          request.form['fecha'],
+          request.form.get('motivo', 'Ajuste de inventario'),
+          request.form.get('referencia', ''),
+          request.form.get('responsable', ''),
+          request.form.get('observaciones', '')))
+    db.execute("UPDATE productos SET stock_actual = stock_actual + ? WHERE id=?", (cantidad, prod_id))
+    prod = db.execute("SELECT nombre FROM productos WHERE id=?", (prod_id,)).fetchone()
+    registrar_log(db, 'Entrada producto', 'Inventario Producto', f'+{cantidad} {prod["nombre"]}')
+    db.commit()
+    flash(f'Entrada registrada: +{cantidad} {prod["nombre"]}.', 'success')
+    db.close()
+    return redirect(url_for('inventario_productos'))
+
+@app.route('/inventario/productos/salida', methods=['POST'])
+@admin_required
+def salida_producto():
+    db = get_db()
+    prod_id = int(request.form['producto_id'])
+    cantidad = int(request.form['cantidad'])
+    forzar_negativo = es_admin() and request.form.get('forzar_stock_negativo') == 'on'
+    prod = db.execute("SELECT nombre, stock_actual FROM productos WHERE id=?", (prod_id,)).fetchone()
+    if cantidad > prod['stock_actual'] and not forzar_negativo:
+        flash(f'Stock insuficiente. Solo hay {prod["stock_actual"]} unidades de {prod["nombre"]}.', 'danger')
+        db.close()
+        return redirect(url_for('inventario_productos'))
+    db.execute("""
+        INSERT INTO movimientos_producto (producto_id, tipo, cantidad, fecha, motivo, referencia, responsable, observaciones)
+        VALUES (?,?,?,?,?,?,?,?)
+    """, (prod_id, 'Salida', cantidad,
+          request.form['fecha'],
+          request.form.get('motivo', 'Venta'),
+          request.form.get('referencia', ''),
+          request.form.get('responsable', ''),
+          request.form.get('observaciones', '')))
+    db.execute("UPDATE productos SET stock_actual = stock_actual - ? WHERE id=?", (cantidad, prod_id))
+    registrar_log(db, 'Salida producto', 'Inventario Producto', f'-{cantidad} {prod["nombre"]}')
+    db.commit()
+    flash(f'Salida registrada: -{cantidad} {prod["nombre"]}.', 'success')
+    db.close()
+    return redirect(url_for('inventario_productos'))
 
 # ─── Compras MP ────────────────────────────────────────────────────────────────
 
@@ -1982,6 +2082,186 @@ def editar_compra_bodega(cid):
         flash('Compra de bodega actualizada. Stock ajustado.', 'success')
     db.close()
     return redirect(url_for('compras_bodega'))
+
+# ─── Eventos / Ferias ───────────────────────────────────────────────────────────
+
+TIPOS_EVENTO = ['Feria', 'Evento', 'Tienda', 'Envío Directo']
+
+def calcular_checklist_evento(evento_id, db):
+    """Para cada elemento del checklist de montaje, cuánto ha salido, cuánto ha
+    regresado y cuánto queda pendiente en ESTE evento — leyendo directamente de
+    movimientos_producto (items tipo Producto) o movimientos_bodega (Demo/Equipo/
+    Consumible), sin llevar un contador aparte."""
+    items = db.execute("SELECT * FROM checklist_items WHERE activo=1 ORDER BY orden").fetchall()
+    resultado = []
+    for item in items:
+        if item['tipo'] == 'Producto':
+            tabla, columna_id, ref_id = 'movimientos_producto', 'producto_id', item['producto_id']
+        else:
+            tabla, columna_id, ref_id = 'movimientos_bodega', 'articulo_id', item['articulo_bodega_id']
+        salida = db.execute(
+            f"SELECT COALESCE(SUM(cantidad),0) as t FROM {tabla} WHERE evento_id=? AND {columna_id}=? AND tipo='Salida'",
+            (evento_id, ref_id)
+        ).fetchone()['t']
+        entrada = db.execute(
+            f"SELECT COALESCE(SUM(cantidad),0) as t FROM {tabla} WHERE evento_id=? AND {columna_id}=? AND tipo='Entrada'",
+            (evento_id, ref_id)
+        ).fetchone()['t']
+        resultado.append({
+            'id': item['id'], 'nombre': item['nombre'], 'tipo': item['tipo'],
+            'salida': salida, 'entrada': entrada, 'pendiente': salida - entrada,
+        })
+    return resultado
+
+@app.route('/eventos')
+def eventos_lista():
+    db = get_db()
+    filtro_tipo = request.args.get('tipo', '')
+    filtro_estado = request.args.get('estado', '')
+    q = "SELECT * FROM eventos WHERE 1=1"
+    params = []
+    if filtro_tipo:
+        q += " AND tipo=?"; params.append(filtro_tipo)
+    if filtro_estado:
+        q += " AND estado=?"; params.append(filtro_estado)
+    q += " ORDER BY id DESC"
+    eventos = db.execute(q, params).fetchall()
+    db.close()
+    return render_template('eventos_lista.html', eventos=eventos, tipos=TIPOS_EVENTO,
+                           filtro_tipo=filtro_tipo, filtro_estado=filtro_estado)
+
+@app.route('/eventos/nuevo', methods=['GET', 'POST'])
+@admin_required
+def evento_nuevo():
+    db = get_db()
+    if request.method == 'POST':
+        nombre = request.form['nombre']
+        tipo = request.form['tipo']
+        db.execute("""
+            INSERT INTO eventos (nombre, tipo, lugar_o_cliente, fecha_inicio, fecha_fin,
+                                  responsable, observaciones, estado)
+            VALUES (?,?,?,?,?,?,?,?)
+        """, (
+            nombre, tipo,
+            request.form.get('lugar_o_cliente', ''),
+            request.form['fecha_inicio'], request.form.get('fecha_fin') or None,
+            request.form.get('responsable', ''), request.form.get('observaciones', ''),
+            'En Curso'
+        ))
+        evento_id = db.last_id()
+        registrar_log(db, 'Nuevo evento', 'Eventos', f'{nombre} ({tipo})')
+        db.commit()
+        flash(f'Evento "{nombre}" creado. Registra el checklist de salida cuando montes.', 'success')
+        db.close()
+        return redirect(url_for('evento_detalle', evento_id=evento_id))
+
+    hoy = date.today().isoformat()
+    db.close()
+    return render_template('eventos_nuevo.html', tipos=TIPOS_EVENTO, hoy=hoy)
+
+@app.route('/eventos/<int:evento_id>')
+def evento_detalle(evento_id):
+    db = get_db()
+    evento = db.execute("SELECT * FROM eventos WHERE id=?", (evento_id,)).fetchone()
+    if not evento:
+        flash('Evento no encontrado.', 'danger')
+        db.close()
+        return redirect(url_for('eventos_lista'))
+
+    checklist = calcular_checklist_evento(evento_id, db)
+
+    mov_prod = db.execute("""
+        SELECT mp.*, p.nombre as item_nombre FROM movimientos_producto mp
+        JOIN productos p ON p.id = mp.producto_id WHERE mp.evento_id=?
+    """, (evento_id,)).fetchall()
+    mov_bod = db.execute("""
+        SELECT mb.*, a.nombre as item_nombre FROM movimientos_bodega mb
+        JOIN articulos_bodega a ON a.id = mb.articulo_id WHERE mb.evento_id=?
+    """, (evento_id,)).fetchall()
+    historial = sorted(list(mov_prod) + list(mov_bod), key=lambda m: m['id'], reverse=True)
+
+    hoy = date.today().isoformat()
+    db.close()
+    return render_template('eventos_detalle.html', evento=evento, checklist=checklist,
+                           historial=historial, hoy=hoy, es_admin=es_admin())
+
+@app.route('/eventos/<int:evento_id>/movimiento', methods=['POST'])
+@admin_required
+def evento_movimiento(evento_id):
+    db = get_db()
+    evento = db.execute("SELECT * FROM eventos WHERE id=?", (evento_id,)).fetchone()
+    if not evento:
+        flash('Evento no encontrado.', 'danger')
+        db.close()
+        return redirect(url_for('eventos_lista'))
+
+    item_id = int(request.form['checklist_item_id'])
+    tipo_mov = request.form['tipo_movimiento']
+    cantidad = int(request.form['cantidad'])
+    fecha = request.form.get('fecha') or date.today().isoformat()
+    responsable = request.form.get('responsable', '')
+    observaciones = request.form.get('observaciones', '')
+    forzar_negativo = es_admin() and request.form.get('forzar_stock_negativo') == 'on'
+
+    item = db.execute("SELECT * FROM checklist_items WHERE id=?", (item_id,)).fetchone()
+    if not item or tipo_mov not in ('Salida', 'Entrada'):
+        flash('Elemento o tipo de movimiento inválido.', 'danger')
+        db.close()
+        return redirect(url_for('evento_detalle', evento_id=evento_id))
+
+    if item['tipo'] == 'Producto':
+        entidad = db.execute("SELECT * FROM productos WHERE id=?", (item['producto_id'],)).fetchone()
+        if tipo_mov == 'Salida' and cantidad > entidad['stock_actual'] and not forzar_negativo:
+            flash(f'Stock insuficiente de {entidad["nombre"]}: hay {entidad["stock_actual"]} disponibles.', 'danger')
+            db.close()
+            return redirect(url_for('evento_detalle', evento_id=evento_id))
+        db.execute("""
+            INSERT INTO movimientos_producto
+            (producto_id, tipo, cantidad, fecha, motivo, referencia, responsable, observaciones, evento_id)
+            VALUES (?,?,?,?,?,?,?,?,?)
+        """, (item['producto_id'], tipo_mov, cantidad, fecha, evento['tipo'], evento['nombre'],
+              responsable, observaciones, evento_id))
+        delta = cantidad if tipo_mov == 'Entrada' else -cantidad
+        db.execute("UPDATE productos SET stock_actual = stock_actual + ? WHERE id=?",
+                   (delta, item['producto_id']))
+    else:
+        entidad = db.execute("SELECT * FROM articulos_bodega WHERE id=?", (item['articulo_bodega_id'],)).fetchone()
+        if tipo_mov == 'Salida' and cantidad > entidad['stock_actual'] and not forzar_negativo:
+            flash(f'Stock insuficiente de {entidad["nombre"]}: hay {entidad["stock_actual"]} disponibles.', 'danger')
+            db.close()
+            return redirect(url_for('evento_detalle', evento_id=evento_id))
+        db.execute("""
+            INSERT INTO movimientos_bodega
+            (articulo_id, tipo, cantidad, fecha, motivo, referencia, responsable, observaciones, evento_id)
+            VALUES (?,?,?,?,?,?,?,?,?)
+        """, (item['articulo_bodega_id'], tipo_mov, cantidad, fecha, evento['tipo'], evento['nombre'],
+              responsable, observaciones, evento_id))
+        delta = cantidad if tipo_mov == 'Entrada' else -cantidad
+        db.execute("UPDATE articulos_bodega SET stock_actual = stock_actual + ? WHERE id=?",
+                   (delta, item['articulo_bodega_id']))
+
+    registrar_log(db, f'{tipo_mov} evento', 'Eventos',
+                  f'{evento["nombre"]} — {tipo_mov} {cantidad} {entidad["nombre"]}')
+    db.commit()
+    flash(f'{tipo_mov} registrada: {cantidad} {entidad["nombre"]}.', 'success')
+    db.close()
+    return redirect(url_for('evento_detalle', evento_id=evento_id))
+
+@app.route('/eventos/<int:evento_id>/cerrar', methods=['POST'])
+@admin_required
+def evento_cerrar(evento_id):
+    db = get_db()
+    evento = db.execute("SELECT nombre FROM eventos WHERE id=?", (evento_id,)).fetchone()
+    if not evento:
+        flash('Evento no encontrado.', 'danger')
+        db.close()
+        return redirect(url_for('eventos_lista'))
+    db.execute("UPDATE eventos SET estado='Cerrado' WHERE id=?", (evento_id,))
+    registrar_log(db, 'Cerrar evento', 'Eventos', evento['nombre'])
+    db.commit()
+    flash('Evento cerrado.', 'success')
+    db.close()
+    return redirect(url_for('evento_detalle', evento_id=evento_id))
 
 # ─── Registro de Actividad ────────────────────────────────────────────────────
 

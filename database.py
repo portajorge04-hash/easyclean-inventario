@@ -374,6 +374,44 @@ SCHEMA_SQLITE = '''
         creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (usuario_id) REFERENCES usuarios(id)
     );
+    CREATE TABLE IF NOT EXISTS eventos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nombre TEXT NOT NULL,
+        tipo TEXT NOT NULL,
+        lugar_o_cliente TEXT,
+        fecha_inicio TEXT NOT NULL,
+        fecha_fin TEXT,
+        responsable TEXT,
+        estado TEXT DEFAULT 'Planeado',
+        observaciones TEXT,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS checklist_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nombre TEXT NOT NULL,
+        tipo TEXT NOT NULL,
+        producto_id INTEGER,
+        articulo_bodega_id INTEGER,
+        orden INTEGER DEFAULT 0,
+        activo INTEGER DEFAULT 1,
+        FOREIGN KEY (producto_id) REFERENCES productos(id),
+        FOREIGN KEY (articulo_bodega_id) REFERENCES articulos_bodega(id)
+    );
+    CREATE TABLE IF NOT EXISTS movimientos_producto (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        producto_id INTEGER NOT NULL,
+        tipo TEXT NOT NULL,
+        cantidad INTEGER NOT NULL,
+        fecha TEXT NOT NULL,
+        motivo TEXT,
+        referencia TEXT,
+        responsable TEXT,
+        observaciones TEXT,
+        evento_id INTEGER,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (producto_id) REFERENCES productos(id),
+        FOREIGN KEY (evento_id) REFERENCES eventos(id)
+    );
 '''
 
 SCHEMA_PG = '''
@@ -586,6 +624,40 @@ SCHEMA_PG = '''
         codigo TEXT NOT NULL,
         expira_en TEXT NOT NULL,
         usado INTEGER DEFAULT 0,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS eventos (
+        id SERIAL PRIMARY KEY,
+        nombre TEXT NOT NULL,
+        tipo TEXT NOT NULL,
+        lugar_o_cliente TEXT,
+        fecha_inicio TEXT NOT NULL,
+        fecha_fin TEXT,
+        responsable TEXT,
+        estado TEXT DEFAULT 'Planeado',
+        observaciones TEXT,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS checklist_items (
+        id SERIAL PRIMARY KEY,
+        nombre TEXT NOT NULL,
+        tipo TEXT NOT NULL,
+        producto_id INTEGER,
+        articulo_bodega_id INTEGER,
+        orden INTEGER DEFAULT 0,
+        activo INTEGER DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS movimientos_producto (
+        id SERIAL PRIMARY KEY,
+        producto_id INTEGER NOT NULL,
+        tipo TEXT NOT NULL,
+        cantidad INTEGER NOT NULL,
+        fecha TEXT NOT NULL,
+        motivo TEXT,
+        referencia TEXT,
+        responsable TEXT,
+        observaciones TEXT,
+        evento_id INTEGER,
         creado_en TEXT DEFAULT CURRENT_TIMESTAMP
     );
 '''
@@ -1095,6 +1167,104 @@ def _mig_v008_ajuste_manual_lote(db):
         db.rollback()  # La columna ya existe — en PostgreSQL hay que limpiar la transacción abortada
 
 
+def _mig_v009_eventos_ferias(db):
+    """
+    Inventario de producto terminado (stock_actual + movimientos_producto) y módulo
+    de Eventos/Ferias: agrupa salidas/entradas de producto, demo, equipo y consumibles
+    de montaje bajo un mismo evento (feria, evento corto, tienda en consignación, envío).
+    """
+    # 1. Columnas nuevas en tablas existentes
+    for tabla, col_name, col_def in [
+        ("productos",          "stock_actual", "INTEGER DEFAULT 0"),
+        ("movimientos_bodega", "evento_id",    "INTEGER"),
+    ]:
+        try:
+            db.execute(f"ALTER TABLE {tabla} ADD COLUMN {col_name} {col_def}")
+            db.commit()
+        except Exception:
+            db.rollback()  # La columna ya existe — en PostgreSQL hay que limpiar la transacción abortada
+
+    # 2. Artículos de bodega para el montaje de feria (reutiliza los que ya existen desde v002)
+    def _asegurar_articulo(nombre, categoria):
+        existe = db.execute("SELECT id FROM articulos_bodega WHERE nombre=?", (nombre,)).fetchone()
+        if existe:
+            return existe['id']
+        db.execute(
+            "INSERT INTO articulos_bodega (nombre, categoria, unidad, stock_actual, stock_minimo) VALUES (?,?,?,?,?)",
+            (nombre, categoria, 'und', 0, 1)
+        )
+        db.commit()
+        return db.last_id()
+
+    articulos_nuevos = [
+        ('Demo Suelas y Sintéticos',   'Demo'),
+        ('Demo Material Textil',       'Demo'),
+        ('Demo Gamuza',                'Demo'),
+        ('Habladores',                 'Equipo Feria'),
+        ('Paños para limpieza y demo', 'Equipo Feria'),
+        ('Tazota para agua',           'Equipo Feria'),
+        ('Zapato para exhibición',     'Equipo Feria'),
+        ('Luces o extensión',          'Equipo Feria'),
+        ('Datáfono',                   'Equipo Feria'),
+        ('QR físico',                  'Equipo Feria'),
+        ('Tijera',                     'Equipo Feria'),
+        ('Lapicero',                   'Equipo Feria'),
+        ('Banquito para los pies',     'Equipo Feria'),
+        ('Pañitos para cliente',       'Consumible Feria'),
+        ('Hoja de reporte',            'Consumible Feria'),
+        ('Cinta doble faz',            'Consumible Feria'),
+        ('Cinta pegante de embalar',   'Consumible Feria'),
+        ('Bolsa de Empacar',           'Consumible Feria'),
+    ]
+    articulo_ids = {nombre: _asegurar_articulo(nombre, cat) for nombre, cat in articulos_nuevos}
+    # Estos ya existían desde v002 (_mig_v002_articulos_bodega) — se reutilizan en vez de duplicarlos
+    for nombre in ('Cepillo de Suelas', 'Cepillo de Tela', 'Bolsa de Kit'):
+        fila = db.execute("SELECT id FROM articulos_bodega WHERE nombre=?", (nombre,)).fetchone()
+        if fila:
+            articulo_ids[nombre] = fila['id']
+
+    # 3. Catálogo del checklist de montaje de feria
+    prod = {r['nombre']: r['id'] for r in db.execute("SELECT id, nombre FROM productos").fetchall()}
+
+    def _asegurar_checklist(nombre, tipo, producto_id, articulo_bodega_id, orden):
+        existe = db.execute("SELECT id FROM checklist_items WHERE nombre=?", (nombre,)).fetchone()
+        if not existe:
+            db.execute("""
+                INSERT INTO checklist_items (nombre, tipo, producto_id, articulo_bodega_id, orden)
+                VALUES (?,?,?,?,?)
+            """, (nombre, tipo, producto_id, articulo_bodega_id, orden))
+            db.commit()
+
+    checklist = [
+        ('Producto de Suela',           'Producto',   prod.get('Suelas y Sintéticos'), None),
+        ('Producto de Tela',            'Producto',   prod.get('Material Textil'), None),
+        ('Producto de Gamuza',          'Producto',   prod.get('Gamuza'), None),
+        ('Demo Suela',                  'Demo',       None, articulo_ids.get('Demo Suelas y Sintéticos')),
+        ('Demo Tela',                   'Demo',       None, articulo_ids.get('Demo Material Textil')),
+        ('Demo Gamuza',                 'Demo',       None, articulo_ids.get('Demo Gamuza')),
+        ('Habladores',                  'Equipo',     None, articulo_ids.get('Habladores')),
+        ('Cepillo suela',               'Equipo',     None, articulo_ids.get('Cepillo de Suelas')),
+        ('Cepillo tela',                'Equipo',     None, articulo_ids.get('Cepillo de Tela')),
+        ('Paños para limpieza y demo',  'Equipo',     None, articulo_ids.get('Paños para limpieza y demo')),
+        ('Tazota para agua',            'Equipo',     None, articulo_ids.get('Tazota para agua')),
+        ('Zapato para exhibición',      'Equipo',     None, articulo_ids.get('Zapato para exhibición')),
+        ('Luces o extensión',           'Equipo',     None, articulo_ids.get('Luces o extensión')),
+        ('Datáfono',                    'Equipo',     None, articulo_ids.get('Datáfono')),
+        ('QR físico',                   'Equipo',     None, articulo_ids.get('QR físico')),
+        ('Tijera',                      'Equipo',     None, articulo_ids.get('Tijera')),
+        ('Lapicero',                    'Equipo',     None, articulo_ids.get('Lapicero')),
+        ('Banquito para los pies',      'Equipo',     None, articulo_ids.get('Banquito para los pies')),
+        ('Pañitos para cliente',        'Consumible', None, articulo_ids.get('Pañitos para cliente')),
+        ('Hoja de reporte',             'Consumible', None, articulo_ids.get('Hoja de reporte')),
+        ('Cinta doble faz',             'Consumible', None, articulo_ids.get('Cinta doble faz')),
+        ('Cinta pegante de embalar',    'Consumible', None, articulo_ids.get('Cinta pegante de embalar')),
+        ('Bolsa de Empacar',            'Consumible', None, articulo_ids.get('Bolsa de Empacar')),
+        ('Bolsas Kits',                 'Consumible', None, articulo_ids.get('Bolsa de Kit')),
+    ]
+    for i, (nombre, tipo, prod_id, art_id) in enumerate(checklist):
+        _asegurar_checklist(nombre, tipo, prod_id, art_id, i)
+
+
 MIGRACIONES = [
     ('v001_datos_iniciales',  _mig_v001_datos_iniciales),
     ('v002_articulos_bodega', _mig_v002_articulos_bodega),
@@ -1104,6 +1274,7 @@ MIGRACIONES = [
     ('v006_restore_backup_20260531', _mig_v006_restore_backup_20260531),
     ('v007_grupos_y_envasado', _mig_v007_grupos_y_envasado),
     ('v008_ajuste_manual_lote', _mig_v008_ajuste_manual_lote),
+    ('v009_eventos_ferias', _mig_v009_eventos_ferias),
 ]
 
 # ─── Guardia de datos (corre en CADA arranque) ────────────────────────────────

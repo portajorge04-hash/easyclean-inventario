@@ -1,0 +1,96 @@
+{% extends 'base.html' %}
+{% block title %}Nuevo Evento{% endblock %}
+{% block page_title %}Nuevo Evento / Feria{% endblock %}
+
+{% block content %}
+<div class="row">
+  <div class="col-lg-7">
+    <div class="card">
+      <div class="card-body p-4">
+        <form method="POST">
+          <div class="row g-3 mb-3">
+            <div class="col-md-7">
+              <label class="form-label fw-semibold">Nombre <span class="text-danger">*</span></label>
+              <input type="text" name="nombre" class="form-control" required placeholder="Ej: Fondo Caribe 2026">
+            </div>
+            <div class="col-md-5">
+              <label class="form-label fw-semibold">Tipo <span class="text-danger">*</span></label>
+              <select name="tipo" id="tipo" class="form-select" required>
+                {% for t in tipos %}
+                <option value="{{ t }}">{{ t }}</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label fw-semibold" id="labelLugar">Lugar</label>
+            <input type="text" name="lugar_o_cliente" class="form-control" placeholder="Ej: Centro de Convenciones, Cartagena">
+          </div>
+
+          <div class="row g-3 mb-3">
+            <div class="col-md-6">
+              <label class="form-label fw-semibold">Fecha de inicio <span class="text-danger">*</span></label>
+              <input type="date" name="fecha_inicio" class="form-control" value="{{ hoy }}" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label fw-semibold" id="labelFechaFin">Fecha de fin (estimada)</label>
+              <input type="date" name="fecha_fin" class="form-control">
+              <div class="form-text" id="hintFechaFin">Déjala vacía si no tiene fecha de cierre definida (típico en Tienda).</div>
+            </div>
+          </div>
+
+          <div class="mb-3">
+            <label class="form-label fw-semibold">Responsable</label>
+            <input type="text" name="responsable" class="form-control" placeholder="Nombre">
+          </div>
+
+          <div class="mb-4">
+            <label class="form-label fw-semibold">Observaciones</label>
+            <textarea name="observaciones" class="form-control" rows="2"></textarea>
+          </div>
+
+          <div class="d-flex gap-2">
+            <button type="submit" class="btn btn-primary px-4"><i class="bi bi-check-circle me-1"></i>Crear Evento</button>
+            <a href="/eventos" class="btn btn-outline-secondary">Cancelar</a>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-5">
+    <div class="card">
+      <div class="card-body">
+        <h6 class="card-title"><i class="bi bi-info-circle me-1"></i>Cómo funciona cada tipo</h6>
+        <ul class="small text-muted mb-0 ps-3">
+          <li><strong>Feria:</strong> arma el checklist completo una sola vez al montar (producto, demo, equipo, insumos). Puede durar varios días — puedes registrar salidas de producto adicionales si se necesita reabastecer, y cierras con la entrada del sobrante y el equipo.</li>
+          <li><strong>Evento:</strong> más corto — normalmente solo una salida de producto y la entrada de lo que no se vendió.</li>
+          <li><strong>Tienda:</strong> consignación — el producto se queda allá. Registra reposiciones (salidas) cuando necesiten más, y una entrada solo si hay una devolución real.</li>
+          <li><strong>Envío Directo:</strong> salida de producto a un cliente, generalmente definitiva.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const tipoSelect = document.getElementById('tipo');
+const labelLugar = document.getElementById('labelLugar');
+const hintFechaFin = document.getElementById('hintFechaFin');
+
+function actualizarEtiquetas() {
+  if (tipoSelect.value === 'Tienda') {
+    labelLugar.textContent = 'Nombre de la tienda';
+  } else if (tipoSelect.value === 'Envío Directo') {
+    labelLugar.textContent = 'Cliente';
+  } else {
+    labelLugar.textContent = 'Lugar';
+  }
+}
+tipoSelect.addEventListener('change', actualizarEtiquetas);
+actualizarEtiquetas();
+</script>
+{% endblock %}

@@ -1,0 +1,75 @@
+{% extends 'base.html' %}
+{% block title %}Eventos y Ferias{% endblock %}
+{% block page_title %}Eventos y Ferias{% endblock %}
+
+{% block content %}
+<div class="card mb-3">
+  <div class="card-body py-2">
+    <form class="row g-2 align-items-end" method="GET">
+      <div class="col-md-3">
+        <label class="form-label small mb-1">Tipo</label>
+        <select name="tipo" class="form-select form-select-sm">
+          <option value="">Todos</option>
+          {% for t in tipos %}
+          <option value="{{ t }}" {% if filtro_tipo==t %}selected{% endif %}>{{ t }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-md-3">
+        <label class="form-label small mb-1">Estado</label>
+        <select name="estado" class="form-select form-select-sm">
+          <option value="">Todos</option>
+          <option value="Planeado" {% if filtro_estado=='Planeado' %}selected{% endif %}>Planeado</option>
+          <option value="En Curso" {% if filtro_estado=='En Curso' %}selected{% endif %}>En Curso</option>
+          <option value="Cerrado" {% if filtro_estado=='Cerrado' %}selected{% endif %}>Cerrado</option>
+        </select>
+      </div>
+      <div class="col-md-2">
+        <button class="btn btn-primary btn-sm w-100">Filtrar</button>
+      </div>
+      <div class="col-md-2 ms-auto text-end">
+        <a href="/eventos/nuevo" class="btn btn-primary btn-sm"><i class="bi bi-plus-circle me-1"></i>Nuevo</a>
+      </div>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover mb-0">
+        <thead>
+          <tr><th>Nombre</th><th>Tipo</th><th>Lugar / Cliente</th><th>Fecha inicio</th><th>Fecha fin</th><th>Estado</th><th></th></tr>
+        </thead>
+        <tbody>
+          {% for e in eventos %}
+          <tr>
+            <td><strong>{{ e['nombre'] }}</strong></td>
+            <td>
+              {% set colores = {'Feria':'#3b82f6','Evento':'#8b5cf6','Tienda':'#f59e0b','Envío Directo':'#10b981'} %}
+              <span class="badge rounded-pill" style="background:{{ colores.get(e['tipo'], '#94a3b8') }};color:#fff">{{ e['tipo'] }}</span>
+            </td>
+            <td style="font-size:.85rem">{{ e['lugar_o_cliente'] or '—' }}</td>
+            <td>{{ e['fecha_inicio'] }}</td>
+            <td>{{ e['fecha_fin'] or '—' }}</td>
+            <td>
+              {% if e['estado'] == 'Cerrado' %}<span class="badge bg-secondary">Cerrado</span>
+              {% elif e['estado'] == 'En Curso' %}<span class="badge bg-success">En Curso</span>
+              {% else %}<span class="badge bg-info text-dark">Planeado</span>{% endif %}
+            </td>
+            <td><a href="/eventos/{{ e['id'] }}" class="btn btn-sm btn-outline-secondary"><i class="bi bi-eye"></i></a></td>
+          </tr>
+          {% else %}
+          <tr>
+            <td colspan="7" class="text-center py-5 text-muted">
+              <i class="bi bi-calendar-event fs-3 d-block mb-2"></i>
+              No hay eventos registrados. <a href="/eventos/nuevo">Crear el primero</a>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
