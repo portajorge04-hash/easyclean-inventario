@@ -277,7 +277,11 @@ def registrar_log(db, accion, modulo, descripcion):
     except Exception:
         pass  # nunca interrumpir la operación principal por un fallo de log
 
-def generar_codigo_lote(producto_id, db):
+MESES_CODIGO = ['ENE', 'FEB', 'MAR', 'ABR', 'MAY', 'JUN', 'JUL', 'AGO', 'SEP', 'OCT', 'NOV', 'DIC']
+
+def generar_codigo_lote(producto_id, db, fecha_produccion=None):
+    """Código legible con la fecha de PRODUCCIÓN (no la del registro): MT-22DIC2026-001.
+    Los lotes antiguos conservan su código (MT-20261222-001)."""
     prod = db.execute("SELECT nombre, prefijo_lote FROM productos WHERE id=?", (producto_id,)).fetchone()
     # Usar prefijo personalizado si existe, si no tomar iniciales del nombre
     if prod['prefijo_lote']:
@@ -285,13 +289,29 @@ def generar_codigo_lote(producto_id, db):
     else:
         palabras = prod['nombre'].split()
         prefijo = ''.join(p[0].upper() for p in palabras if p)[:3]
-    hoy = datetime.now().strftime('%Y%m%d')
+    try:
+        fecha = datetime.strptime(fecha_produccion, '%Y-%m-%d')
+    except (TypeError, ValueError):
+        fecha = datetime.now()
+    fecha_txt = f"{fecha.day:02d}{MESES_CODIGO[fecha.month - 1]}{fecha.year}"
     ultimo = db.execute(
         "SELECT codigo_lote FROM lotes_produccion WHERE codigo_lote LIKE ? ORDER BY id DESC LIMIT 1",
-        (f'{prefijo}-{hoy}-%',)
+        (f'{prefijo}-{fecha_txt}-%',)
     ).fetchone()
     seq = int(ultimo['codigo_lote'].split('-')[-1]) + 1 if ultimo else 1
-    return f"{prefijo}-{hoy}-{seq:03d}"
+    return f"{prefijo}-{fecha_txt}-{seq:03d}"
+
+# Factor a gramos. Los líquidos se toman con densidad 1 (1 ml ≈ 1 g), igual que la fórmula.
+_FACTOR_UNIDAD = {'kg': 1000.0, 'g': 1.0, 'l': 1000.0, 'ml': 1.0}
+
+def convertir_unidad(cantidad, de, a):
+    """Convierte entre kg, g, L y ml. Devuelve None si no se puede (ej. 'und' -> 'kg')."""
+    de, a = (de or '').strip().lower(), (a or '').strip().lower()
+    if de == a:
+        return cantidad
+    if de in _FACTOR_UNIDAD and a in _FACTOR_UNIDAD:
+        return cantidad * _FACTOR_UNIDAD[de] / _FACTOR_UNIDAD[a]
+    return None
 
 def calcular_consumo(producto_id, num_lotes, db):
     ingredientes = db.execute("""
@@ -306,11 +326,8 @@ def calcular_consumo(producto_id, num_lotes, db):
     for ing in ingredientes:
         cant_total = ing['cantidad'] * num_lotes
         # Normalizar todo a la unidad del stock
-        if ing['unidad'] == 'g' and ing['unidad_stock'] == 'kg':
-            cant_stock = cant_total / 1000
-        elif ing['unidad'] == 'ml' and ing['unidad_stock'] == 'kg':
-            cant_stock = cant_total / 1000
-        else:
+        cant_stock = convertir_unidad(cant_total, ing['unidad'], ing['unidad_stock'])
+        if cant_stock is None:
             cant_stock = cant_total
         consumo.append({
             'mp_id': ing['id'],
@@ -420,12 +437,31 @@ CATEGORIAS_EMPAQUE = {
     'Otro': 'No se descuenta automáticamente',
 }
 
-def mover_empaque(db, emp_id, cantidad, tipo, motivo, referencia='', observaciones='', fecha=None):
+MOTIVOS_CONTEO = ('Conteo físico', 'Conciliación')
+
+def mover_mp(db, mp_id, cantidad, tipo, motivo, referencia='', observaciones='', fecha=None, siempre=False):
+    """Kardex de materia prima: aplica el delta (en la unidad del stock) y lo deja
+    registrado con el stock resultante. siempre=True registra aunque el delta sea 0
+    (un conteo físico que cuadra también es un punto de partida de la conciliación)."""
+    cantidad = round(float(cantidad), 4)
+    if cantidad == 0 and not siempre:
+        return
+    db.execute("UPDATE materias_primas SET stock_actual = stock_actual + ? WHERE id=?", (cantidad, mp_id))
+    row = db.execute("SELECT stock_actual FROM materias_primas WHERE id=?", (mp_id,)).fetchone()
+    db.execute("""
+        INSERT INTO movimientos_mp
+        (materia_prima_id, tipo, cantidad, stock_resultante, fecha, motivo, referencia, responsable, observaciones)
+        VALUES (?,?,?,?,?,?,?,?,?)
+    """, (mp_id, tipo, cantidad, row['stock_actual'] if row else None,
+          fecha or date.today().isoformat(), motivo, referencia,
+          session.get('nombre', 'sistema'), observaciones))
+
+def mover_empaque(db, emp_id, cantidad, tipo, motivo, referencia='', observaciones='', fecha=None, siempre=False):
     """Único punto que modifica tipos_empaque.stock_actual: aplica el delta
     (positivo suma, negativo resta) y deja el movimiento en el kardex
     movimientos_empaque con el stock resultante."""
     cantidad = int(cantidad)
-    if cantidad == 0:
+    if cantidad == 0 and not siempre:
         return
     db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual + ? WHERE id=?", (cantidad, emp_id))
     row = db.execute("SELECT stock_actual FROM tipos_empaque WHERE id=?", (emp_id,)).fetchone()
@@ -537,7 +573,20 @@ def calcular_pendientes(db):
         fila['ultimo'] = f'{ultimo["fecha"]} por {ultimo["usuario"]}' if ultimo else f'Envasado el {s["fecha"]}'
         sesiones.append(fila)
 
-    return {'qc': qc, 'envasar': envasar, 'sesiones': sesiones,
+    # Para el cierre en bloque: se sugiere cerrar todo menos el lote abierto más reciente de cada producto
+    abiertos = qc + envasar
+    mas_reciente = {}
+    for l in abiertos:
+        actual = mas_reciente.get(l['producto_id'])
+        if actual is None or (l['fecha_produccion'], l['id']) > (actual['fecha_produccion'], actual['id']):
+            mas_reciente[l['producto_id']] = l
+    for l in abiertos:
+        l['sugerir_cierre'] = mas_reciente[l['producto_id']]['id'] != l['id']
+        if 'litros_disponibles' not in l:
+            l['litros_disponibles'] = litros_disponibles_lote(l['id'], db)
+    abiertos.sort(key=lambda l: (l['fecha_produccion'], l['id']))
+
+    return {'qc': qc, 'envasar': envasar, 'sesiones': sesiones, 'abiertos': abiertos,
             'total': len(qc) + len(envasar) + len(sesiones)}
 
 @app.route('/pendientes')
@@ -640,7 +689,7 @@ def produccion_nueva():
                   '. Un administrador puede forzar la operación si el stock en el sistema está desactualizado.', 'danger')
             return redirect(url_for('produccion_nueva'))
 
-        codigo = generar_codigo_lote(producto_id, db)
+        codigo = generar_codigo_lote(producto_id, db, fecha)
 
         db.execute("""
             INSERT INTO lotes_produccion
@@ -988,6 +1037,37 @@ def produccion_cerrar(lote_id):
     flash(f'Lote {lote["codigo_lote"]} cerrado. Sobrante guardado como merma: {round(litros_merma, 2)} L.', 'success')
     return redirect(_destino_seguro(url_for('produccion_detalle', lote_id=lote_id)))
 
+@app.route('/produccion/cerrar-varios', methods=['POST'])
+@admin_required
+def produccion_cerrar_varios():
+    """Cierre en bloque de lotes que ya se envasaron y guardaron físicamente pero nunca se
+    registraron en el sistema. No suma producto terminado ni descuenta empaques (eso ya
+    pasó en la realidad y se corrige con conteo físico); guarda en el motivo los litros
+    que el sistema creía disponibles, para no perder el dato."""
+    ids = [int(i) for i in request.form.getlist('lote_ids') if i.isdigit()]
+    motivo = request.form.get('motivo') or 'Envasado y almacenado sin registrar en el sistema'
+    detalle = request.form.get('detalle', '').strip()
+    if not ids:
+        flash('No marcaste ningún lote para cerrar.', 'warning')
+        return redirect(url_for('pendientes'))
+    db = get_db()
+    cerrados = []
+    for lote_id in ids:
+        lote = db.execute("SELECT * FROM lotes_produccion WHERE id=?", (lote_id,)).fetchone()
+        if not lote or lote['cerrado']:
+            continue
+        sobrante = litros_disponibles_lote(lote_id, db)
+        texto = f'{motivo} — el sistema marcaba {round(sobrante, 2)} L sin registrar'
+        if detalle:
+            texto += f' — {detalle}'
+        cerrar_lote(db, lote, texto, 0)
+        cerrados.append(lote['codigo_lote'])
+    db.commit()
+    db.close()
+    flash(f'{len(cerrados)} lote(s) cerrados: {", ".join(cerrados)}. Recuerda ajustar producto terminado y '
+          f'empaques con un conteo físico.', 'success')
+    return redirect(url_for('pendientes'))
+
 @app.route('/produccion/<int:lote_id>/reabrir', methods=['POST'])
 @admin_required
 def produccion_reabrir(lote_id):
@@ -1082,6 +1162,7 @@ def productos_compatibles_json(lote_id):
     tanque = obtener_tanque(db)
     db.close()
     return jsonify({
+        'litros_producidos': lote['litros_producidos'] or 0,
         'litros_disponibles': litros_disp,
         'tanque_litros': tanque['litros_actuales'],
         'espacio_tanque': round(CAPACIDAD_TANQUE_ENVASADO_L - tanque['litros_actuales'], 4),
@@ -1169,8 +1250,8 @@ def envasado_nueva():
 
         for e in envases:
             db.execute(
-                "INSERT INTO envasado_consumo_empaque (envasado_id, tipo_empaque_id, cantidad_usada) VALUES (?,?,?)",
-                (sesion_id, e['id'], unidades_envasadas)
+                "INSERT INTO envasado_consumo_empaque (envasado_id, tipo_empaque_id, cantidad_usada, fecha) VALUES (?,?,?,?)",
+                (sesion_id, e['id'], unidades_envasadas, fecha)
             )
             mover_empaque(db, e['id'], -unidades_envasadas, 'Consumo', 'Envasado', codigo, fecha=fecha)
 
@@ -1281,6 +1362,19 @@ def estado_sesion(s):
         'pct': round(100 * (almacenadas + merma) / envasadas) if envasadas else 100,
     }
 
+def etiquetas_a_descontar(db, producto_id):
+    """Una etiqueta por cada nombre distinto (frontal, trasera…). Si hay varios
+    registros con el mismo nombre (duplicados), se descuenta del que tiene más stock."""
+    elegidas = {}
+    for e in db.execute(
+        "SELECT id, nombre, stock_actual FROM tipos_empaque WHERE producto_id=? AND categoria='Etiqueta' ORDER BY id",
+        (producto_id,)
+    ).fetchall():
+        clave = (e['nombre'] or '').strip().lower()
+        if clave not in elegidas or (e['stock_actual'] or 0) > (elegidas[clave]['stock_actual'] or 0):
+            elegidas[clave] = e
+    return list(elegidas.values())
+
 def _entero(valor):
     valor = (valor or '').strip()
     return int(valor) if valor.isdigit() else 0
@@ -1321,11 +1415,7 @@ def envasado_avance(sesion_id):
         return redirect(destino)
 
     if etiquetadas:
-        # Todas las etiquetas del producto (frontal, trasera…), no solo la primera
-        etiquetas = db.execute(
-            "SELECT id, nombre FROM tipos_empaque WHERE producto_id=? AND categoria='Etiqueta'",
-            (sesion['producto_id'],)
-        ).fetchall()
+        etiquetas = etiquetas_a_descontar(db, sesion['producto_id'])
         forzar_negativo = es_admin() and request.form.get('forzar_stock_negativo') == 'on'
         faltantes = verificar_stock_suficiente(
             db, [('tipos_empaque', 'stock_actual', e['id'], etiquetadas, e['nombre']) for e in etiquetas])
@@ -1336,8 +1426,8 @@ def envasado_avance(sesion_id):
             return redirect(destino)
         for etiqueta in etiquetas:
             db.execute(
-                "INSERT INTO envasado_consumo_empaque (envasado_id, tipo_empaque_id, cantidad_usada) VALUES (?,?,?)",
-                (sesion_id, etiqueta['id'], etiquetadas))
+                "INSERT INTO envasado_consumo_empaque (envasado_id, tipo_empaque_id, cantidad_usada, fecha) VALUES (?,?,?,?)",
+                (sesion_id, etiqueta['id'], etiquetadas, date.today().isoformat()))
             mover_empaque(db, etiqueta['id'], -etiquetadas, 'Consumo', 'Etiquetado', sesion['codigo_sesion'])
         if faltantes:
             registrar_log(db, 'Stock forzado a negativo', 'Envasado',
@@ -1535,9 +1625,10 @@ def ajuste_mp():
     db = get_db()
     mp_id = request.form['mp_id']
     nuevo_stock = float(request.form['nuevo_stock'])
-    mp = db.execute("SELECT nombre FROM materias_primas WHERE id=?", (mp_id,)).fetchone()
-    db.execute("UPDATE materias_primas SET stock_actual=? WHERE id=?", (nuevo_stock, mp_id))
-    registrar_log(db, 'Ajuste stock', 'Inventario MP', f'{mp["nombre"]} → {nuevo_stock}')
+    mp = db.execute("SELECT nombre, stock_actual FROM materias_primas WHERE id=?", (mp_id,)).fetchone()
+    # El ajuste es un conteo físico: queda en el kardex y sirve de punto de partida de la conciliación
+    mover_mp(db, mp_id, nuevo_stock - (mp['stock_actual'] or 0), 'Ajuste', 'Conteo físico', siempre=True)
+    registrar_log(db, 'Ajuste stock', 'Inventario MP', f'{mp["nombre"]}: {mp["stock_actual"]} → {nuevo_stock}')
     db.commit()
     flash('Stock actualizado.', 'success')
     db.close()
@@ -1620,7 +1711,7 @@ def ajuste_empaque():
     emp = db.execute("SELECT nombre, stock_actual FROM tipos_empaque WHERE id=?", (emp_id,)).fetchone()
     # El ajuste (conteo físico) queda en el kardex como la diferencia contra el stock del sistema
     mover_empaque(db, emp_id, nuevo_stock - emp['stock_actual'], 'Ajuste',
-                  'Conteo físico', observaciones=request.form.get('observaciones', ''))
+                  'Conteo físico', observaciones=request.form.get('observaciones', ''), siempre=True)
     registrar_log(db, 'Ajuste stock', 'Empaques', f'{emp["nombre"]}: {emp["stock_actual"]} → {nuevo_stock}')
     db.commit()
     flash('Stock de empaque actualizado.', 'success')
@@ -1664,6 +1755,156 @@ def editar_empaque(emp_id):
     flash('Empaque actualizado.', 'success')
     db.close()
     return redirect(url_for('inventario_empaques'))
+
+# ─── Conciliación de inventario (materia prima y empaques) ────────────────────
+
+def _ultimo_conteo(db, tabla, columna_id, item_id):
+    marcas = ','.join('?' * len(MOTIVOS_CONTEO))
+    return db.execute(f"""
+        SELECT fecha, stock_resultante FROM {tabla}
+        WHERE {columna_id}=? AND tipo='Ajuste' AND motivo IN ({marcas})
+        ORDER BY fecha DESC, id DESC LIMIT 1
+    """, (item_id, *MOTIVOS_CONTEO)).fetchone()
+
+def conciliar_mp(db, mp):
+    """Debería haber = último conteo físico + compras − consumos en producción,
+    contando solo lo fechado DESPUÉS del conteo (lo del mismo día se asume ya contado)."""
+    conteo = _ultimo_conteo(db, 'movimientos_mp', 'materia_prima_id', mp['id'])
+    desde = conteo['fecha'] if conteo else '0000-00-00'
+    detalle = []
+    for c in db.execute("""
+        SELECT fecha, cantidad, unidad, proveedor, numero_factura FROM compras_mp
+        WHERE materia_prima_id=? AND fecha > ? ORDER BY fecha, id
+    """, (mp['id'], desde)).fetchall():
+        conv = convertir_unidad(c['cantidad'], c['unidad'], mp['unidad'])
+        detalle.append({'fecha': c['fecha'], 'tipo': 'Compra', 'cantidad': conv if conv is not None else c['cantidad'],
+                        'texto': f'{c["cantidad"]} {c["unidad"]} · {c["proveedor"] or "sin proveedor"}'
+                                 f'{" · " + c["numero_factura"] if c["numero_factura"] else ""}'})
+    for c in db.execute("""
+        SELECT lp.fecha_produccion as fecha, lp.codigo_lote, lc.cantidad_usada
+        FROM lote_consumo_mp lc JOIN lotes_produccion lp ON lp.id=lc.lote_id
+        WHERE lc.materia_prima_id=? AND lp.fecha_produccion > ? ORDER BY lp.fecha_produccion, lp.id
+    """, (mp['id'], desde)).fetchall():
+        detalle.append({'fecha': c['fecha'], 'tipo': 'Consumo', 'cantidad': -c['cantidad_usada'],
+                        'texto': f'Mezcla {c["codigo_lote"]}'})
+    return _resumen_conciliacion(mp, conteo, detalle, mp['unidad'])
+
+def conciliar_empaque(db, emp):
+    conteo = _ultimo_conteo(db, 'movimientos_empaque', 'tipo_empaque_id', emp['id'])
+    desde = conteo['fecha'] if conteo else '0000-00-00'
+    detalle = []
+    for c in db.execute("""
+        SELECT fecha, cantidad, proveedor, numero_factura FROM compras_empaque
+        WHERE tipo_empaque_id=? AND fecha > ? ORDER BY fecha, id
+    """, (emp['id'], desde)).fetchall():
+        detalle.append({'fecha': c['fecha'], 'tipo': 'Compra', 'cantidad': c['cantidad'],
+                        'texto': f'{c["proveedor"] or "sin proveedor"}'
+                                 f'{" · " + c["numero_factura"] if c["numero_factura"] else ""}'})
+    for c in db.execute("""
+        SELECT COALESCE(ce.fecha, es.fecha) as fecha, es.codigo_sesion, ce.cantidad_usada
+        FROM envasado_consumo_empaque ce JOIN envasado_sesiones es ON es.id=ce.envasado_id
+        WHERE ce.tipo_empaque_id=? AND COALESCE(ce.fecha, es.fecha) > ?
+        ORDER BY COALESCE(ce.fecha, es.fecha), ce.id
+    """, (emp['id'], desde)).fetchall():
+        detalle.append({'fecha': c['fecha'], 'tipo': 'Consumo', 'cantidad': -c['cantidad_usada'],
+                        'texto': f'Envasado/etiquetado {c["codigo_sesion"]}'})
+    for c in db.execute("""
+        SELECT lp.fecha_produccion as fecha, lp.codigo_lote, lc.cantidad_usada
+        FROM lote_consumo_empaque lc JOIN lotes_produccion lp ON lp.id=lc.lote_id
+        WHERE lc.tipo_empaque_id=? AND lp.fecha_produccion > ?
+    """, (emp['id'], desde)).fetchall():
+        detalle.append({'fecha': c['fecha'], 'tipo': 'Consumo', 'cantidad': -c['cantidad_usada'],
+                        'texto': f'Lote {c["codigo_lote"]} (registro antiguo)'})
+    # Entradas y salidas manuales (las compras y consumos ya se cuentan arriba desde su tabla)
+    for m in db.execute("""
+        SELECT fecha, tipo, cantidad, motivo, referencia FROM movimientos_empaque
+        WHERE tipo_empaque_id=? AND tipo IN ('Entrada', 'Salida') AND COALESCE(motivo, '') != 'Compra' AND fecha > ?
+        ORDER BY fecha, id
+    """, (emp['id'], desde)).fetchall():
+        detalle.append({'fecha': m['fecha'], 'tipo': m['tipo'], 'cantidad': m['cantidad'],
+                        'texto': f'{m["motivo"] or ""}{" · " + m["referencia"] if m["referencia"] else ""}'})
+    return _resumen_conciliacion(emp, conteo, detalle, 'uds')
+
+def _resumen_conciliacion(item, conteo, detalle, unidad):
+    detalle.sort(key=lambda d: d['fecha'] or '')
+    base = conteo['stock_resultante'] if conteo else 0
+    compras = sum(d['cantidad'] for d in detalle if d['tipo'] == 'Compra')
+    consumos = -sum(d['cantidad'] for d in detalle if d['tipo'] == 'Consumo')
+    manuales = sum(d['cantidad'] for d in detalle if d['tipo'] in ('Entrada', 'Salida'))
+    esperado = round(base + compras - consumos + manuales, 4)
+    sistema = item['stock_actual'] or 0
+    return {
+        'id': item['id'], 'nombre': item['nombre'], 'unidad': unidad,
+        'conteo_fecha': conteo['fecha'] if conteo else None, 'base': base,
+        'compras': round(compras, 4), 'consumos': round(consumos, 4), 'manuales': round(manuales, 4),
+        'esperado': esperado, 'sistema': sistema, 'diferencia': round(sistema - esperado, 4),
+        'detalle': detalle, 'producto': item['producto_nombre'] if 'producto_nombre' in item.keys() else None,
+    }
+
+@app.route('/inventario/conciliacion')
+def conciliacion():
+    db = get_db()
+    mps = [conciliar_mp(db, m) for m in
+           db.execute("SELECT * FROM materias_primas WHERE activo=1 ORDER BY nombre").fetchall()]
+    emps = [conciliar_empaque(db, e) for e in db.execute("""
+        SELECT te.*, p.nombre as producto_nombre
+        FROM tipos_empaque te LEFT JOIN productos p ON p.id=te.producto_id
+        ORDER BY p.nombre, te.nombre
+    """).fetchall()]
+    db.close()
+    return render_template('conciliacion.html', mps=mps, emps=emps,
+                           hoy=date.today().isoformat(), es_admin=es_admin())
+
+@app.route('/inventario/conciliacion', methods=['POST'])
+@admin_required
+def conciliacion_guardar():
+    """Guarda el conteo físico: ajusta el stock al valor contado y deja el ajuste en el
+    kardex (motivo 'Conciliación'). Ese conteo es el nuevo punto de partida."""
+    fecha = request.form.get('fecha') or date.today().isoformat()
+    obs = request.form.get('observaciones', '').strip()
+    db = get_db()
+    ajustados = []
+
+    def _leer(nombre):
+        valor = request.form.get(nombre, '').strip().replace(',', '.')
+        if valor == '':
+            return None
+        try:
+            return float(valor)
+        except ValueError:
+            return None
+
+    for mp in db.execute("SELECT * FROM materias_primas WHERE activo=1").fetchall():
+        fisico = _leer(f'mp_{mp["id"]}')
+        if fisico is None:
+            continue
+        r = conciliar_mp(db, mp)
+        mover_mp(db, mp['id'], fisico - (mp['stock_actual'] or 0), 'Ajuste', 'Conciliación', fecha=fecha, siempre=True,
+                 observaciones=f'Debería haber {r["esperado"]} {mp["unidad"]}, sistema {mp["stock_actual"]}, contado {fisico}'
+                               f'{" — " + obs if obs else ""}')
+        ajustados.append(f'{mp["nombre"]}: {mp["stock_actual"]} → {fisico} {mp["unidad"]}')
+
+    for emp in db.execute("SELECT * FROM tipos_empaque").fetchall():
+        fisico = _leer(f'emp_{emp["id"]}')
+        if fisico is None:
+            continue
+        fisico = int(round(fisico))
+        r = conciliar_empaque(db, emp)
+        mover_empaque(db, emp['id'], fisico - (emp['stock_actual'] or 0), 'Ajuste', 'Conciliación', fecha=fecha, siempre=True,
+                      observaciones=f'Debería haber {r["esperado"]}, sistema {emp["stock_actual"]}, contado {fisico}'
+                                    f'{" — " + obs if obs else ""}')
+        ajustados.append(f'{emp["nombre"]}: {emp["stock_actual"]} → {fisico} uds')
+
+    if not ajustados:
+        flash('No escribiste ningún conteo físico.', 'warning')
+        db.close()
+        return redirect(url_for('conciliacion'))
+    for linea in ajustados:
+        registrar_log(db, 'Conciliación', 'Inventario', f'{fecha} — {linea}')
+    db.commit()
+    db.close()
+    flash(f'Conteo guardado para {len(ajustados)} ítems con fecha {fecha}. Desde ahí parte la próxima conciliación.', 'success')
+    return redirect(url_for('conciliacion'))
 
 # ─── Inventario de Producto Terminado ──────────────────────────────────────────
 
@@ -1746,6 +1987,90 @@ def salida_producto():
     db.close()
     return redirect(url_for('inventario_productos'))
 
+# ─── Salidas de fábrica (despachos a ferias / puntos de venta) ─────────────────
+
+MOTIVOS_DESPACHO = ('Salida de fábrica', 'Devolución a fábrica')
+
+@app.route('/despachos', methods=['GET', 'POST'])
+@operario_o_admin_required
+def despachos():
+    """Una sola pantalla para todo lo que sale de la fábrica (o regresa): producto
+    terminado y artículos de bodega. Cada línea queda en su movimiento con destino,
+    fecha y responsable, y el stock se descuenta (o se devuelve) en el acto."""
+    db = get_db()
+    if request.method == 'POST':
+        sentido = request.form.get('sentido', 'Salida')
+        if sentido not in ('Salida', 'Entrada'):
+            sentido = 'Salida'
+        destino = request.form.get('destino', '').strip()
+        fecha = request.form.get('fecha') or date.today().isoformat()
+        responsable = request.form.get('responsable', '').strip() or session.get('nombre', '')
+        obs = request.form.get('observaciones', '').strip()
+        forzar = es_admin() and request.form.get('forzar_stock_negativo') == 'on'
+        motivo = MOTIVOS_DESPACHO[0] if sentido == 'Salida' else MOTIVOS_DESPACHO[1]
+        if not destino:
+            flash('Escribe el destino (feria, punto de venta o cliente).', 'warning')
+            db.close()
+            return redirect(url_for('despachos'))
+
+        lineas = []
+        for p in db.execute("SELECT id, nombre, stock_actual FROM productos").fetchall():
+            cant = _entero(request.form.get(f'prod_{p["id"]}'))
+            if cant:
+                lineas.append(('productos', 'movimientos_producto', 'producto_id', p, cant))
+        for a in db.execute("SELECT id, nombre, stock_actual FROM articulos_bodega WHERE activo=1").fetchall():
+            cant = _entero(request.form.get(f'art_{a["id"]}'))
+            if cant:
+                lineas.append(('articulos_bodega', 'movimientos_bodega', 'articulo_id', a, cant))
+        if not lineas:
+            flash('No escribiste ninguna cantidad.', 'warning')
+            db.close()
+            return redirect(url_for('despachos'))
+
+        if sentido == 'Salida' and not forzar:
+            faltan = [f'{item["nombre"]}: hay {item["stock_actual"] or 0}, salen {cant}'
+                      for _, _, _, item, cant in lineas if cant > (item['stock_actual'] or 0)]
+            if faltan:
+                flash('No alcanza el stock del sistema: ' + '; '.join(faltan) +
+                      '. Si el stock del sistema está desactualizado, un administrador puede forzar la salida.', 'danger')
+                db.close()
+                return redirect(url_for('despachos'))
+
+        for tabla, tabla_mov, col, item, cant in lineas:
+            db.execute(f"""
+                INSERT INTO {tabla_mov} ({col}, tipo, cantidad, fecha, motivo, referencia, responsable, observaciones)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (item['id'], sentido, cant, fecha, motivo, destino, responsable, obs))
+            db.execute(f"UPDATE {tabla} SET stock_actual = stock_actual + ? WHERE id=?",
+                       (cant if sentido == 'Entrada' else -cant, item['id']))
+        resumen = ', '.join(f'{cant} {item["nombre"]}' for _, _, _, item, cant in lineas)
+        registrar_log(db, motivo, 'Despachos', f'{destino} — {resumen} ({responsable})')
+        db.commit()
+        db.close()
+        flash(f'{motivo} registrada ({destino}): {resumen}.', 'success')
+        return redirect(url_for('despachos'))
+
+    productos = db.execute("SELECT id, nombre, stock_actual FROM productos ORDER BY nombre").fetchall()
+    articulos = db.execute(
+        "SELECT id, nombre, categoria, stock_actual FROM articulos_bodega WHERE activo=1 ORDER BY categoria, nombre"
+    ).fetchall()
+    marcas = ','.join('?' * len(MOTIVOS_DESPACHO))
+    recientes = db.execute(f"""
+        SELECT m.fecha, m.tipo, m.cantidad, m.referencia, m.responsable, p.nombre as item, m.id, 'Producto' as clase
+        FROM movimientos_producto m JOIN productos p ON p.id=m.producto_id WHERE m.motivo IN ({marcas})
+        UNION ALL
+        SELECT m.fecha, m.tipo, m.cantidad, m.referencia, m.responsable, a.nombre as item, m.id, 'Bodega' as clase
+        FROM movimientos_bodega m JOIN articulos_bodega a ON a.id=m.articulo_id WHERE m.motivo IN ({marcas})
+        ORDER BY 1 DESC, 7 DESC LIMIT 60
+    """, (*MOTIVOS_DESPACHO, *MOTIVOS_DESPACHO)).fetchall()
+    destinos = [r['referencia'] for r in db.execute("""
+        SELECT DISTINCT referencia FROM movimientos_bodega WHERE referencia IS NOT NULL AND referencia != ''
+        UNION SELECT DISTINCT referencia FROM movimientos_producto WHERE referencia IS NOT NULL AND referencia != ''
+    """).fetchall()]
+    db.close()
+    return render_template('despachos.html', productos=productos, articulos=articulos, recientes=recientes,
+                           destinos=sorted(set(destinos)), hoy=date.today().isoformat(), es_admin=es_admin())
+
 # ─── Compras MP ────────────────────────────────────────────────────────────────
 
 @app.route('/compras/mp', methods=['GET', 'POST'])
@@ -1766,6 +2091,15 @@ def compras_mp():
         factura = request.form.get('numero_factura', '')
         obs = request.form.get('observaciones', '')
 
+        mp = db.execute("SELECT nombre, unidad FROM materias_primas WHERE id=?", (mp_id,)).fetchone()
+        # El stock se lleva en la unidad de la materia prima: una compra de 1 kg de algo
+        # que se inventaría en g debe sumar 1000 g, no 1.
+        cantidad_stock = convertir_unidad(cantidad, unidad, mp['unidad'])
+        if cantidad_stock is None:
+            flash(f'{mp["nombre"]} se inventaría en {mp["unidad"]}; no se puede registrar la compra en {unidad}.', 'danger')
+            db.close()
+            return redirect(url_for('compras_mp'))
+
         db.execute("""
             INSERT INTO compras_mp (materia_prima_id, fecha, cantidad, unidad, proveedor,
             precio_unitario, precio_total, numero_factura, observaciones)
@@ -1773,11 +2107,11 @@ def compras_mp():
         """, (mp_id, fecha, cantidad, unidad, proveedor, precio_u, precio_t, factura, obs))
 
         db.execute("UPDATE materias_primas SET stock_actual = stock_actual + ? WHERE id=?",
-                   (cantidad, mp_id))
-        mp_nombre = db.execute("SELECT nombre FROM materias_primas WHERE id=?", (mp_id,)).fetchone()['nombre']
-        registrar_log(db, 'Nueva compra', 'Compras MP', f'{mp_nombre} — {cantidad} {unidad} — {fecha}')
+                   (cantidad_stock, mp_id))
+        registrar_log(db, 'Nueva compra', 'Compras MP', f'{mp["nombre"]} — {cantidad} {unidad} — {fecha}')
         db.commit()
-        flash('Compra registrada y stock actualizado.', 'success')
+        extra = f' (= {round(cantidad_stock, 4)} {mp["unidad"]} en inventario)' if unidad != mp['unidad'] else ''
+        flash(f'Compra registrada y stock actualizado{extra}.', 'success')
         db.close()
         return redirect(url_for('compras_mp'))
 
@@ -2262,8 +2596,10 @@ def eliminar_compra_mp(cid):
     db = get_db()
     c = db.execute("SELECT * FROM compras_mp WHERE id=?", (cid,)).fetchone()
     if c:
+        unidad_stock = db.execute("SELECT unidad FROM materias_primas WHERE id=?", (c['materia_prima_id'],)).fetchone()['unidad']
+        revertir = convertir_unidad(c['cantidad'], c['unidad'], unidad_stock)
         db.execute("UPDATE materias_primas SET stock_actual = stock_actual - ? WHERE id=?",
-                   (c['cantidad'], c['materia_prima_id']))
+                   (c['cantidad'] if revertir is None else revertir, c['materia_prima_id']))
         mp_n = db.execute("SELECT nombre FROM materias_primas WHERE id=?", (c['materia_prima_id'],)).fetchone()['nombre']
         db.execute("DELETE FROM compras_mp WHERE id=?", (cid,))
         registrar_log(db, 'Eliminar compra', 'Compras MP', f'{mp_n} — {c["cantidad"]} {c["unidad"]} — {c["fecha"]}')
@@ -2294,8 +2630,10 @@ def editar_compra_mp(cid):
             cid
         ))
         if diferencia != 0:
+            unidad_stock = db.execute("SELECT unidad FROM materias_primas WHERE id=?", (c['materia_prima_id'],)).fetchone()['unidad']
+            dif_stock = convertir_unidad(diferencia, c['unidad'], unidad_stock)
             db.execute("UPDATE materias_primas SET stock_actual = stock_actual + ? WHERE id=?",
-                       (diferencia, c['materia_prima_id']))
+                       (diferencia if dif_stock is None else dif_stock, c['materia_prima_id']))
         mp_n = db.execute("SELECT nombre FROM materias_primas WHERE id=?", (c['materia_prima_id'],)).fetchone()['nombre']
         registrar_log(db, 'Editar compra', 'Compras MP', f'{mp_n} — cantidad: {c["cantidad"]}→{nueva_cant}')
         db.commit()
@@ -2640,7 +2978,41 @@ def admin_estado():
     db.close()
     return render_template('admin_estado.html', tablas=tablas, migraciones=migraciones, ok=ok, use_pg=USE_PG)
 
+TABLAS_EXPORTACION_COMPLETA = [
+    'productos', 'formula_grupos', 'formula_ingredientes', 'materias_primas', 'tipos_empaque', 'articulos_bodega',
+    'operarios', 'lotes_produccion', 'lote_operarios', 'lote_consumo_mp', 'lote_consumo_empaque',
+    'envasado_sesiones', 'envasado_operarios', 'envasado_consumo_empaque', 'envasado_avances',
+    'envasado_tanque', 'envasado_tanque_eventos',
+    'compras_mp', 'compras_empaque', 'compras_bodega',
+    'movimientos_mp', 'movimientos_empaque', 'movimientos_producto', 'movimientos_bodega',
+    'eventos', 'checklist_items', 'log_actividad', 'schema_migrations',
+]
+
+@app.route('/admin/exportar-completo')
+@admin_required
+def admin_exportar_completo():
+    """Copia de solo lectura de TODAS las tablas (sin contraseñas) para conciliar o respaldar."""
+    db = get_db()
+    datos = {'exportado_en': datetime.now().isoformat(), 'version': 'EasyClean Pro — exportación completa'}
+    for tabla in TABLAS_EXPORTACION_COMPLETA:
+        try:
+            datos[tabla] = [dict(zip(r.keys(), r)) for r in db.execute(f"SELECT * FROM {tabla} ORDER BY 1").fetchall()]
+        except Exception as e:
+            db.rollback()
+            datos[tabla] = {'error': str(e)}
+    datos['usuarios'] = [dict(zip(r.keys(), r)) for r in
+                         db.execute("SELECT id, username, nombre, rol, activo FROM usuarios ORDER BY id").fetchall()]
+    db.close()
+    from flask import Response
+    nombre_archivo = f'easyclean_completo_{datetime.now().strftime("%Y%m%d_%H%M%S")}.json'
+    return Response(
+        json.dumps(datos, ensure_ascii=False, indent=2, default=str),
+        mimetype='application/json',
+        headers={'Content-Disposition': f'attachment; filename={nombre_archivo}'}
+    )
+
 @app.route('/admin/exportar')
+@admin_required
 def admin_exportar():
     db = get_db()
     def rows(query, params=()):

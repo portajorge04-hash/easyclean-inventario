@@ -17,6 +17,10 @@
         <span class="badge bg-warning text-dark px-3 py-2">En proceso · {{ est.pct }}%</span>
       {% endif %}
     </div>
+    {% import '_graficos.html' as g %}
+    <div class="d-flex gap-4 align-items-center flex-wrap mb-2">
+      {{ g.envase(est.pct, (est.almacenadas + est.merma) ~ ' de ' ~ est.envasadas, 'Avance de la sesión') }}
+      <div class="flex-grow-1">
     <div class="row text-center g-2 mb-2">
       <div class="col-3"><div class="fw-bold fs-5">{{ est.envasadas }}</div><div class="small text-muted">Envasadas</div></div>
       <div class="col-3"><div class="fw-bold fs-5">{{ est.etiquetadas }}</div><div class="small text-muted">Etiquetadas</div></div>
@@ -24,6 +28,8 @@
       <div class="col-3"><div class="fw-bold fs-5 {{ 'text-danger' if est.merma }}">{{ est.merma }}</div><div class="small text-muted">Dañadas</div></div>
     </div>
     <div class="progress mb-2" style="height:8px"><div class="progress-bar bg-success" style="width:{{ est.pct }}%"></div></div>
+      </div>
+    </div>
     {% if not est.terminada %}
     <p class="small mb-3">Falta: <strong>{{ est.por_etiquetar }}</strong> por etiquetar y <strong>{{ est.por_almacenar }}</strong> etiquetadas por guardar.</p>
 

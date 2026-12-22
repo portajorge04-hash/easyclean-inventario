@@ -231,6 +231,30 @@
       .content-area { padding: .65rem; }
       .card-body { padding: .85rem; }
     }
+    /* ── Gráficos animados: tanque y envase (templates/_graficos.html) ── */
+    .ec-grafico { display:inline-flex; flex-direction:column; align-items:center; gap:.25rem; }
+    .ec-grafico-dato { font-size:.8rem; color:#334155; white-space:nowrap; }
+    .ec-grafico-titulo { font-size:.7rem; color:#64748b; text-transform:uppercase; letter-spacing:.04em; text-align:center; }
+    .ec-tanque { position:relative; width:92px; height:118px; border:3px solid #94a3b8; border-top-width:6px;
+                 border-radius:10px 10px 18px 18px; background:#f1f5f9; overflow:hidden; }
+    .ec-grafico.ec-mini .ec-tanque { width:46px; height:58px; border-width:2px; border-top-width:4px; border-radius:6px 6px 10px 10px; }
+    .ec-liquido { position:absolute; left:0; right:0; bottom:0; height:var(--nivel);
+                  background:linear-gradient(180deg, #38bdf8 0%, #1c20c4 100%); transition:height 1.2s ease; }
+    .ec-liquido.ec-verde { background:linear-gradient(180deg, #4ade80 0%, #15803d 100%); }
+    .ec-ola { position:absolute; left:0; right:0; top:-9px; height:10px;
+              background:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 10' preserveAspectRatio='none'><path d='M0 5 Q 15 0 30 5 T 60 5 V10 H0 Z' fill='%2338bdf8'/></svg>") repeat-x;
+              background-size:46px 10px; animation:ec-ola 2.6s linear infinite; }
+    .ec-ola-2 { opacity:.45; top:-7px; animation-duration:4.2s; animation-direction:reverse; }
+    .ec-verde .ec-ola { background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 10' preserveAspectRatio='none'><path d='M0 5 Q 15 0 30 5 T 60 5 V10 H0 Z' fill='%234ade80'/></svg>"); }
+    .ec-vacio .ec-ola { display:none; }
+    .ec-marcas { position:absolute; inset:0; display:flex; flex-direction:column; justify-content:space-evenly; pointer-events:none; }
+    .ec-marcas span { display:block; width:14px; border-top:2px solid rgba(100,116,139,.35); margin-left:auto; }
+    .ec-envase { display:flex; flex-direction:column; align-items:center; }
+    .ec-tapa { width:26px; height:12px; background:#1c20c4; border-radius:4px 4px 0 0; }
+    .ec-cuerpo { position:relative; width:56px; height:96px; border:3px solid #94a3b8; border-radius:14px 14px 10px 10px;
+                 background:#f1f5f9; overflow:hidden; }
+    @keyframes ec-ola { from { background-position-x:0; } to { background-position-x:46px; } }
+    @media (prefers-reduced-motion: reduce) { .ec-ola { animation:none; } .ec-liquido { transition:none; } }
   </style>
   {% block head %}{% endblock %}
 </head>
@@ -285,6 +309,12 @@
     </a>
     <a href="/inventario/productos" class="nav-link-item {% if '/inventario/productos' in request.path %}active{% endif %}">
       <i class="bi bi-boxes"></i><span class="link-text">Producto Terminado</span>
+    </a>
+    <a href="/despachos" class="nav-link-item {% if request.path == '/despachos' %}active{% endif %}">
+      <i class="bi bi-truck"></i><span class="link-text">Salidas de fábrica</span>
+    </a>
+    <a href="/inventario/conciliacion" class="nav-link-item {% if '/inventario/conciliacion' in request.path %}active{% endif %}">
+      <i class="bi bi-calculator"></i><span class="link-text">Conciliación</span>
     </a>
     <a href="/bodega" class="nav-link-item {% if '/bodega' in request.path %}active{% endif %}">
       <i class="bi bi-archive"></i><span class="link-text">Bodega</span>

@@ -3,10 +3,19 @@
 {% block page_title %}Registrar Sesión de Envasado{% endblock %}
 
 {% block content %}
+{% import '_graficos.html' as g %}
 
 <!-- Paso 1: estado del tanque -->
 <div class="card mb-3">
   <div class="card-body py-3 px-4">
+    <div class="d-flex gap-4 align-items-end flex-wrap mb-3">
+      {{ g.tanque(tanque['litros_actuales'] or 0, capacidad, 'Tanque de envasado', id='graf-tanque') }}
+      <div id="graf-lote-wrap" style="display:none">{{ g.tanque(0, 1, 'Lote seleccionado', id='graf-lote') }}</div>
+      <div class="small text-muted" style="max-width:340px">
+        El tanque de envasado se llena con los litros que pasas del lote y baja con cada unidad envasada.
+        Al elegir el lote verás cuánto le queda y cómo quedaría después de esta sesión.
+      </div>
+    </div>
     {% if tanque['litros_actuales'] and tanque['litros_actuales'] > 0 %}
     <div class="d-flex align-items-center gap-3 flex-wrap">
       <span class="badge px-3 py-2" style="background:#fef3c7;color:#92400e;border:1px solid #fcd34d;font-size:.85rem">
@@ -51,7 +60,7 @@
           <div class="mb-3" id="seccion-producto" style="display:none">
             <label class="form-label fw-semibold">2. Producto a envasar esta sesión <span class="text-danger">*</span></label>
             <select name="producto_id" id="producto_id" class="form-select" required></select>
-            <div class="form-text">Solo se listan productos compatibles con esta mezcla (misma fórmula / grupo).</div>
+            <div class="form-text">Aparecen los productos que se envasan con esta misma mezcla (ej.: un lote de Material Textil sirve para Material Textil o Gamuza). Elige cuál vas a envasar: se descuentan sus propios envases y etiquetas.</div>
           </div>
 
           <!-- Paso 4: litros -->
@@ -217,9 +226,30 @@ loteSelect.addEventListener('change', async () => {
   // Si solo hay un producto compatible, elegirlo de una vez
   if (datosActuales.productos.length === 1) productoSelect.value = datosActuales.productos[0].id;
   actualizarCierre();
+  actualizarGraficos();
   actualizarUnidadesEstimadas();
   actualizarEmpaques();
 });
+
+// Gráficos: nivel del lote después de pasar los litros, y del tanque de envasado
+function pintarTanque(id, litros, capacidad) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const pct = capacidad > 0 ? Math.max(0, Math.min(100, litros / capacidad * 100)) : 0;
+  const t = el.querySelector('.ec-tanque');
+  t.style.setProperty('--nivel', pct.toFixed(1) + '%');
+  t.classList.toggle('ec-vacio', pct <= 0);
+  el.querySelector('.ec-litros').textContent = (Math.round(litros * 100) / 100).toString();
+  el.querySelector('.ec-capacidad').textContent = (Math.round(capacidad * 100) / 100).toString();
+}
+function actualizarGraficos() {
+  if (!datosActuales) return;
+  const pasar = Math.max(0, parseFloat(litrosInput.value || 0));
+  document.getElementById('graf-lote-wrap').style.display = '';
+  pintarTanque('graf-lote', Math.max(0, datosActuales.litros_disponibles - pasar), datosActuales.litros_producidos || datosActuales.litros_disponibles);
+  pintarTanque('graf-tanque', Math.min({{ capacidad }}, datosActuales.tanque_litros + pasar), {{ capacidad }});
+}
+litrosInput.addEventListener('input', actualizarGraficos);
 
 // Sugerir cerrar el lote cuando se pasa todo lo que queda
 function actualizarCierre() {

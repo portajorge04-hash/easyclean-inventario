@@ -1,0 +1,134 @@
+{% extends 'base.html' %}
+{% block title %}Salidas de Fábrica{% endblock %}
+{% block page_title %}Salidas de Fábrica{% endblock %}
+
+{% block content %}
+<form method="POST" id="formDespacho">
+<div class="row g-3">
+  <div class="col-lg-8">
+    <div class="card mb-3">
+      <div class="card-body">
+        <div class="btn-group w-100 mb-3" role="group">
+          <input type="radio" class="btn-check" name="sentido" id="s_salida" value="Salida" checked>
+          <label class="btn btn-outline-warning fw-semibold" for="s_salida"><i class="bi bi-box-arrow-up me-1"></i>Sale de la fábrica</label>
+          <input type="radio" class="btn-check" name="sentido" id="s_entrada" value="Entrada">
+          <label class="btn btn-outline-success fw-semibold" for="s_entrada"><i class="bi bi-box-arrow-in-down me-1"></i>Regresa a la fábrica</label>
+        </div>
+        <div class="row g-2">
+          <div class="col-md-5">
+            <label class="form-label small fw-semibold">Destino / origen <span class="text-danger">*</span></label>
+            <input type="text" name="destino" class="form-control" list="lista-destinos" required placeholder="Ej: Mall plaza puente">
+            <datalist id="lista-destinos">{% for d in destinos %}<option value="{{ d }}">{% endfor %}</datalist>
+          </div>
+          <div class="col-md-3">
+            <label class="form-label small fw-semibold">Fecha</label>
+            <input type="date" name="fecha" class="form-control" value="{{ hoy }}">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold">Responsable</label>
+            <input type="text" name="responsable" class="form-control" value="{{ session.get('nombre', '') }}">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-header bg-white"><h6 class="mb-0"><i class="bi bi-box-seam me-1"></i>Producto terminado</h6></div>
+      <div class="card-body p-0">
+        <table class="table table-sm align-middle mb-0">
+          <thead class="table-light"><tr><th>Producto</th><th class="text-end">En fábrica</th><th style="width:130px">Cantidad</th></tr></thead>
+          <tbody>
+            {% for p in productos %}
+            <tr>
+              <td>{{ p['nombre'] }}</td>
+              <td class="text-end {{ 'text-danger' if (p['stock_actual'] or 0) <= 0 }}">{{ p['stock_actual'] or 0 }}</td>
+              <td><input type="number" min="0" name="prod_{{ p['id'] }}" class="form-control form-control-sm cant" placeholder="0"></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card mb-3">
+      <div class="card-header bg-white"><h6 class="mb-0"><i class="bi bi-archive me-1"></i>Cepillos, bolsas y artículos de bodega</h6></div>
+      <div class="card-body p-0">
+        <table class="table table-sm align-middle mb-0">
+          <thead class="table-light"><tr><th>Artículo</th><th class="text-end">En fábrica</th><th style="width:130px">Cantidad</th></tr></thead>
+          <tbody>
+            {% for a in articulos %}
+            <tr>
+              <td>{{ a['nombre'] }} <span class="small text-muted">· {{ a['categoria'] }}</span></td>
+              <td class="text-end {{ 'text-danger' if (a['stock_actual'] or 0) <= 0 }}">{{ a['stock_actual'] or 0 }}</td>
+              <td><input type="number" min="0" name="art_{{ a['id'] }}" class="form-control form-control-sm cant" placeholder="0"></td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-4">
+    <div class="card mb-3" style="position:sticky;top:1rem">
+      <div class="card-body">
+        <h6 class="card-title"><i class="bi bi-clipboard-check me-1"></i>Resumen</h6>
+        <p class="small text-muted mb-2" id="resumen">Escribe las cantidades que salen.</p>
+        <label class="form-label small fw-semibold">Observaciones</label>
+        <textarea name="observaciones" class="form-control form-control-sm mb-2" rows="2"></textarea>
+        {% if es_admin %}
+        <div class="form-check mb-2">
+          <input class="form-check-input" type="checkbox" name="forzar_stock_negativo" id="forzar">
+          <label class="form-check-label small text-danger" for="forzar">El stock del sistema está desactualizado: registrar igual</label>
+        </div>
+        {% endif %}
+        <button class="btn btn-primary w-100"><i class="bi bi-check2-circle me-1"></i>Registrar</button>
+        <small class="text-muted d-block mt-2">Cada línea descuenta (o devuelve) el inventario y queda con destino, fecha y responsable.</small>
+      </div>
+    </div>
+  </div>
+</div>
+</form>
+
+<div class="card">
+  <div class="card-header bg-white"><h6 class="mb-0"><i class="bi bi-clock-history me-1"></i>Últimas salidas y regresos</h6></div>
+  <div class="table-responsive">
+    <table class="table table-sm mb-0">
+      <thead><tr><th>Fecha</th><th>Tipo</th><th>Ítem</th><th class="text-end">Cant.</th><th>Destino / origen</th><th>Responsable</th></tr></thead>
+      <tbody>
+        {% for r in recientes %}
+        <tr>
+          <td style="white-space:nowrap">{{ r['fecha'] }}</td>
+          <td>{% if r['tipo'] == 'Salida' %}<span class="badge bg-warning text-dark">Salió</span>{% else %}<span class="badge bg-success">Regresó</span>{% endif %}</td>
+          <td>{{ r['item'] }}</td>
+          <td class="text-end fw-bold">{{ r['cantidad'] }}</td>
+          <td>{{ r['referencia'] }}</td>
+          <td class="small text-muted">{{ r['responsable'] }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="6" class="text-center text-muted py-3">Aún no hay salidas registradas desde esta pantalla.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+const form = document.getElementById('formDespacho');
+function actualizarResumen() {
+  const partes = [];
+  form.querySelectorAll('.cant').forEach(i => {
+    const n = parseInt(i.value || 0);
+    if (n > 0) partes.push(n + ' ' + i.closest('tr').cells[0].innerText.split(' · ')[0]);
+  });
+  const sale = document.getElementById('s_salida').checked;
+  document.getElementById('resumen').textContent = partes.length
+    ? (sale ? 'Sale: ' : 'Regresa: ') + partes.join(', ')
+    : 'Escribe las cantidades que salen.';
+}
+form.addEventListener('input', actualizarResumen);
+form.addEventListener('change', actualizarResumen);
+</script>
+{% endblock %}

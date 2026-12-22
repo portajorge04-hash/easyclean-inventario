@@ -52,9 +52,12 @@
             <small class="text-muted">Verificar la variable DATABASE_URL en Railway</small>
           </div>
         {% endif %}
-        <div class="ms-auto">
-          <a href="/admin/exportar" class="btn btn-primary btn-sm">
-            <i class="bi bi-download me-1"></i>Descargar Respaldo (JSON)
+        <div class="ms-auto d-flex gap-2 flex-wrap">
+          <a href="/admin/exportar-completo" class="btn btn-primary btn-sm">
+            <i class="bi bi-download me-1"></i>Exportación completa (JSON)
+          </a>
+          <a href="/admin/exportar" class="btn btn-outline-secondary btn-sm">
+            <i class="bi bi-download me-1"></i>Respaldo resumido
           </a>
         </div>
       </div>

@@ -1,0 +1,124 @@
+{% extends 'base.html' %}
+{% block title %}Conciliación de Inventario{% endblock %}
+{% block page_title %}Conciliación de Inventario{% endblock %}
+
+{% macro numero(v) %}{{ ('%.3f'|format(v)).rstrip('0').rstrip('.') if v is not none else '—' }}{% endmacro %}
+
+{% macro tabla(items, prefijo, paso) %}
+<div class="table-responsive">
+  <table class="table table-sm align-middle mb-0">
+    <thead class="table-light">
+      <tr>
+        <th>Ítem</th>
+        <th class="text-end">Último conteo</th>
+        <th class="text-end">+ Compras</th>
+        <th class="text-end">− Consumos</th>
+        <th class="text-end">± Otros</th>
+        <th class="text-end">= Debería haber</th>
+        <th class="text-end">Sistema</th>
+        <th class="text-end">Diferencia</th>
+        {% if es_admin %}<th style="min-width:110px">Conteo físico</th>{% endif %}
+      </tr>
+    </thead>
+    <tbody>
+      {% for r in items %}
+      {% set cuadra = (r.diferencia|abs) < 0.001 %}
+      <tr>
+        <td>
+          <a class="fw-semibold text-decoration-none" data-bs-toggle="collapse" href="#det-{{ prefijo }}-{{ r.id }}">
+            <i class="bi bi-chevron-down small"></i> {{ r.nombre }}
+          </a>
+          {% if r.producto %}<div class="small text-muted">{{ r.producto }}</div>{% endif %}
+        </td>
+        <td class="text-end small">
+          {% if r.conteo_fecha %}{{ numero(r.base) }}<div class="text-muted">{{ r.conteo_fecha }}</div>
+          {% else %}<span class="badge bg-light text-muted border">Sin conteo</span>{% endif %}
+        </td>
+        <td class="text-end text-success">{{ numero(r.compras) }}</td>
+        <td class="text-end text-danger">{{ numero(r.consumos) }}</td>
+        <td class="text-end">{{ numero(r.manuales) if r.manuales else '—' }}</td>
+        <td class="text-end fw-bold">{{ numero(r.esperado) }}</td>
+        <td class="text-end">{{ numero(r.sistema) }}</td>
+        <td class="text-end">
+          {% if cuadra %}<span class="badge bg-success">Cuadra</span>
+          {% else %}<span class="badge {{ 'bg-warning text-dark' if r.conteo_fecha else 'bg-secondary' }}">{{ '%+.3f'|format(r.diferencia)|replace('.000', '') }}</span>{% endif %}
+        </td>
+        {% if es_admin %}
+        <td><input type="number" step="{{ paso }}" name="{{ prefijo }}_{{ r.id }}" class="form-control form-control-sm"
+                   placeholder="{{ r.unidad }}"></td>
+        {% endif %}
+      </tr>
+      <tr class="collapse" id="det-{{ prefijo }}-{{ r.id }}">
+        <td colspan="{{ 9 if es_admin else 8 }}" class="bg-light">
+          <div class="small">
+            <strong>Movimientos {{ 'desde el conteo del ' ~ r.conteo_fecha if r.conteo_fecha else 'desde el inicio (no hay conteo físico registrado)' }}:</strong>
+            {% if r.detalle %}
+            <table class="table table-sm mb-0 mt-1 bg-white">
+              {% for d in r.detalle %}
+              <tr>
+                <td style="width:110px">{{ d.fecha }}</td>
+                <td style="width:90px">{{ d.tipo }}</td>
+                <td class="text-end {{ 'text-success' if d.cantidad > 0 else 'text-danger' }}" style="width:120px">
+                  {{ '+' if d.cantidad > 0 }}{{ numero(d.cantidad) }} {{ r.unidad }}</td>
+                <td class="text-muted">{{ d.texto }}</td>
+              </tr>
+              {% endfor %}
+            </table>
+            {% else %}<span class="text-muted">Ninguno.</span>{% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endmacro %}
+
+{% block content %}
+<div class="card mb-3">
+  <div class="card-body small">
+    <h6 class="card-title"><i class="bi bi-calculator me-1"></i>Cómo leer esta pantalla</h6>
+    <p class="mb-2"><strong>Debería haber</strong> = último conteo físico + compras (por fecha de compra) − lo que se gastó en producción
+      ± entradas/salidas manuales. <strong>Diferencia</strong> = lo que dice el sistema − lo que debería haber.</p>
+    <ul class="mb-2 ps-3">
+      <li>Sin conteo previo, el cálculo parte de 0 y la diferencia gris solo es orientativa (no conocemos el inventario con el que se arrancó).</li>
+      <li>Toca el nombre de cada ítem para ver cada compra (fecha, proveedor, factura) y cada consumo (lote o sesión).</li>
+      <li>El conteo cubre todo lo fechado hasta ese día. Cuéntalo al <strong>cerrar el día</strong>, o elige la fecha de ayer si cuentas en la mañana antes de producir.</li>
+    </ul>
+    <p class="mb-0 text-muted">Nada cambia hasta que guardes un conteo físico. Al guardarlo, el stock queda igual a lo contado y el ajuste queda registrado.</p>
+  </div>
+</div>
+
+<form method="POST" action="/inventario/conciliacion">
+  <div class="card mb-3">
+    <div class="card-header bg-white"><h6 class="mb-0"><i class="bi bi-droplet me-1"></i>Materias primas</h6></div>
+    {{ tabla(mps, 'mp', '0.001') }}
+  </div>
+
+  <div class="card mb-3">
+    <div class="card-header bg-white"><h6 class="mb-0"><i class="bi bi-box2 me-1"></i>Empaques y envases</h6></div>
+    {{ tabla(emps, 'emp', '1') }}
+  </div>
+
+  {% if es_admin %}
+  <div class="card mb-4">
+    <div class="card-body row g-2 align-items-end">
+      <div class="col-md-3">
+        <label class="form-label small fw-semibold">Fecha del conteo</label>
+        <input type="date" name="fecha" class="form-control form-control-sm" value="{{ hoy }}" required>
+      </div>
+      <div class="col-md-6">
+        <label class="form-label small fw-semibold">Observaciones (opcional)</label>
+        <input type="text" name="observaciones" class="form-control form-control-sm" placeholder="Ej: conteo de cierre de año con Cristian">
+      </div>
+      <div class="col-md-3">
+        <button class="btn btn-primary btn-sm w-100"
+                onclick="return confirm('¿Guardar el conteo físico? El stock de los ítems que llenaste quedará igual a lo contado.');">
+          <i class="bi bi-check2-square me-1"></i>Guardar conteo físico</button>
+      </div>
+      <div class="col-12"><small class="text-muted">Solo se ajustan los ítems donde escribiste un número; los vacíos no cambian.</small></div>
+    </div>
+  </div>
+  {% endif %}
+</form>
+{% endblock %}

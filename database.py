@@ -424,6 +424,20 @@ SCHEMA_SQLITE = '''
         creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY (envasado_id) REFERENCES envasado_sesiones(id)
     );
+    CREATE TABLE IF NOT EXISTS movimientos_mp (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        materia_prima_id INTEGER NOT NULL,
+        tipo TEXT NOT NULL,
+        cantidad REAL NOT NULL,
+        stock_resultante REAL,
+        fecha TEXT NOT NULL,
+        motivo TEXT,
+        referencia TEXT,
+        responsable TEXT,
+        observaciones TEXT,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (materia_prima_id) REFERENCES materias_primas(id)
+    );
     CREATE TABLE IF NOT EXISTS movimientos_empaque (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tipo_empaque_id INTEGER NOT NULL,
@@ -694,6 +708,19 @@ SCHEMA_PG = '''
         almacenadas INTEGER DEFAULT 0,
         merma INTEGER DEFAULT 0,
         usuario TEXT,
+        observaciones TEXT,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS movimientos_mp (
+        id SERIAL PRIMARY KEY,
+        materia_prima_id INTEGER NOT NULL,
+        tipo TEXT NOT NULL,
+        cantidad REAL NOT NULL,
+        stock_resultante REAL,
+        fecha TEXT NOT NULL,
+        motivo TEXT,
+        referencia TEXT,
+        responsable TEXT,
         observaciones TEXT,
         creado_en TEXT DEFAULT CURRENT_TIMESTAMP
     );
@@ -1350,6 +1377,69 @@ def _mig_v014_flujo_simplificado(db):
     db.commit()
 
 
+def _mig_v015_vincular_gamuza(db):
+    """
+    Gamuza se envasa con la misma mezcla de Material Textil, en envase de 110 ml.
+    Si Gamuza existía antes de v007, nunca quedó en el grupo de fórmula y no
+    aparecía al envasar un lote de Material Textil. Vincula por nombre y crea
+    sus empaques solo si faltan; no borra ni cambia stock de nada.
+    """
+    grupo = db.execute("SELECT id FROM formula_grupos WHERE nombre=?", ('Base Textil-Gamuza',)).fetchone()
+    if not grupo:
+        db.execute("INSERT INTO formula_grupos (nombre, descripcion) VALUES (?,?)",
+            ('Base Textil-Gamuza',
+             'Material Textil y Gamuza se mezclan con la misma materia prima; solo cambia el tamaño de envase.'))
+        db.commit()
+        grupo = db.execute("SELECT id FROM formula_grupos WHERE nombre=?", ('Base Textil-Gamuza',)).fetchone()
+    grupo_id = grupo['id']
+
+    productos = db.execute("SELECT id, nombre, tamano_envase_ml, formula_grupo_id FROM productos").fetchall()
+    textiles = [p for p in productos if 'textil' in p['nombre'].lower()]
+    gamuzas = [p for p in productos if 'gamuza' in p['nombre'].lower()]
+
+    for p in textiles + gamuzas:
+        if p['formula_grupo_id'] != grupo_id:
+            print(f"[v015] {p['nombre']}: grupo de fórmula {p['formula_grupo_id']} -> {grupo_id}")
+            db.execute("UPDATE productos SET formula_grupo_id=? WHERE id=?", (grupo_id, p['id']))
+
+    # Empaques de Gamuza/Velvet Clean sin producto (ej. la tapa spray): nunca se descontaban
+    if gamuzas:
+        for e in db.execute("SELECT id, nombre FROM tipos_empaque WHERE producto_id IS NULL").fetchall():
+            n = (e['nombre'] or '').lower()
+            if 'gamuza' in n or 'velvet' in n:
+                print(f"[v015] {e['nombre']}: asociado a {gamuzas[0]['nombre']}")
+                db.execute("UPDATE tipos_empaque SET producto_id=? WHERE id=?", (gamuzas[0]['id'], e['id']))
+
+    for g in gamuzas:
+        if g['tamano_envase_ml'] != 110:
+            print(f"[v015] {g['nombre']}: envase {g['tamano_envase_ml']} ml -> 110 ml")
+            db.execute("UPDATE productos SET tamano_envase_ml=110 WHERE id=?", (g['id'],))
+        for categoria, nombre in (('Envase', 'Envase 110ml (Gamuza)'), ('Etiqueta', 'Etiqueta Gamuza')):
+            existe = db.execute(
+                "SELECT id FROM tipos_empaque WHERE producto_id=? AND categoria=?", (g['id'], categoria)
+            ).fetchone()
+            if not existe:
+                print(f"[v015] creando empaque faltante: {nombre}")
+                db.execute(
+                    "INSERT INTO tipos_empaque (nombre, producto_id, stock_actual, stock_minimo, categoria) VALUES (?,?,?,?,?)",
+                    (nombre, g['id'], 0, 300, categoria))
+    db.commit()
+
+
+def _mig_v016_conciliacion(db):
+    """
+    Conciliación de inventario: la tabla movimientos_mp (kardex de ajustes y conteos
+    de materia prima) la crea el schema. Aquí solo se agrega la fecha a cada consumo
+    de empaque: las etiquetas se descuentan el día del avance, no el día del envasado.
+    Los consumos anteriores quedan con la fecha de su sesión.
+    """
+    try:
+        db.execute("ALTER TABLE envasado_consumo_empaque ADD COLUMN fecha TEXT")
+        db.commit()
+    except Exception:
+        db.rollback()  # La columna ya existe — en PostgreSQL hay que limpiar la transacción abortada
+
+
 MIGRACIONES = [
     ('v001_datos_iniciales',  _mig_v001_datos_iniciales),
     ('v002_articulos_bodega', _mig_v002_articulos_bodega),
@@ -1362,6 +1452,8 @@ MIGRACIONES = [
     ('v009_eventos_ferias', _mig_v009_eventos_ferias),
     ('v013_movimientos_empaque', _mig_v013_movimientos_empaque),
     ('v014_flujo_simplificado', _mig_v014_flujo_simplificado),
+    ('v015_vincular_gamuza', _mig_v015_vincular_gamuza),
+    ('v016_conciliacion', _mig_v016_conciliacion),
 ]
 
 # ─── Guardia de datos (corre en CADA arranque) ────────────────────────────────

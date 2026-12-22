@@ -20,6 +20,7 @@
 {% endblock %}
 
 {% block content %}
+{% import '_graficos.html' as g %}
 {% set nxt = '/pendientes' %}
 
 <!-- Mapa del proceso -->
@@ -42,6 +43,76 @@
 {% if not p.total %}
 <div class="alert alert-success"><i class="bi bi-check-circle me-1"></i>Todo al día. Para producir más, empieza en
   <a href="/produccion/nueva" class="alert-link">Mezclar lote</a>.</div>
+{% endif %}
+
+{% set sugeridos = p.abiertos|selectattr('sugerir_cierre')|list %}
+{% if es_admin and sugeridos %}
+<div class="alert alert-warning d-flex align-items-center gap-3 flex-wrap">
+  <i class="bi bi-exclamation-triangle-fill fs-4"></i>
+  <div class="flex-grow-1">
+    <strong>Hay {{ p.abiertos|length }} lotes abiertos.</strong>
+    Si algunos ya se envasaron y guardaron pero nunca se registraron, ciérralos aquí de una vez.
+  </div>
+  <button class="btn btn-warning btn-sm fw-semibold" data-bs-toggle="modal" data-bs-target="#modalCerrarVarios">
+    <i class="bi bi-lock me-1"></i>Cerrar lotes antiguos</button>
+</div>
+
+<div class="modal fade" id="modalCerrarVarios" tabindex="-1">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <form method="POST" action="/produccion/cerrar-varios">
+        <div class="modal-header"><h6 class="modal-title">Cerrar lotes que ya se envasaron</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+          <p class="small text-muted mb-2">
+            Vienen marcados todos menos el lote más reciente de cada producto. <strong>Revisa la lista</strong> y desmarca
+            los que de verdad todavía tienen líquido por envasar.
+          </p>
+          <div class="table-responsive">
+            <table class="table table-sm align-middle">
+              <thead><tr><th></th><th>Lote</th><th>Producto</th><th>Fecha</th><th>Estado</th><th class="text-end">Litros sin registrar</th></tr></thead>
+              <tbody>
+                {% for l in p.abiertos %}
+                <tr>
+                  <td><input class="form-check-input" type="checkbox" name="lote_ids" value="{{ l['id'] }}" {{ 'checked' if l['sugerir_cierre'] }}></td>
+                  <td><code>{{ l['codigo_lote'] }}</code></td>
+                  <td>{{ l['producto_nombre'] }}</td>
+                  <td>{{ l['fecha_produccion'] }}</td>
+                  <td class="small">{{ 'Apta' if l['fase_actual'] == 'Aprobado' else 'Sin revisar calidad' }}</td>
+                  <td class="text-end">{{ l['litros_disponibles'] }} L</td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <div class="row g-2">
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Motivo</label>
+              <select name="motivo" class="form-select form-select-sm">
+                <option>Envasado y almacenado sin registrar en el sistema</option>
+                <option>Envasado y vendido sin registrar en el sistema</option>
+                <option>Otro</option>
+              </select>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Detalle (opcional)</label>
+              <input type="text" name="detalle" class="form-control form-control-sm">
+            </div>
+          </div>
+          <div class="alert alert-info small mt-3 mb-0">
+            <strong>No se borra nada.</strong> Cada lote queda cerrado con fecha, quién lo cerró, el motivo y los litros que el
+            sistema marcaba. Esto <strong>no</strong> suma producto terminado ni descuenta empaques (eso ya pasó en la
+            realidad): después corrige esos inventarios con un conteo físico.
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Cancelar</button>
+          <button class="btn btn-primary btn-sm" onclick="return confirm('¿Cerrar los lotes marcados?');">Cerrar lotes marcados</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
 {% endif %}
 
 <!-- Paso 3: Control de calidad -->
@@ -74,6 +145,7 @@
 <div class="card mb-3" id="paso-envasar">
   <div class="card-body">
     <div class="paso-titulo"><div class="paso-num">4</div><h6 class="mb-0">Envasar lotes aprobados</h6></div>
+    <div class="float-end ms-3">{{ g.tanque(tanque['litros_actuales'] or 0, 20, 'Tanque de envasado', tamano='ec-mini') }}</div>
     <p class="small text-muted mb-2">
       Tanque de envasado:
       {% if tanque['litros_actuales'] and tanque['litros_actuales'] > 0 %}
@@ -83,6 +155,7 @@
     </p>
     {% for l in p.envasar %}
     <div class="item-pend d-flex align-items-center gap-3 flex-wrap">
+      {{ g.tanque(l['litros_disponibles'], l['litros_producidos'] or 1, tamano='ec-mini') }}
       <div class="flex-grow-1">
         <a href="/produccion/{{ l['id'] }}" class="fw-bold">{{ l['codigo_lote'] }}</a> · {{ l['producto_nombre'] }}
         <div class="small text-muted">

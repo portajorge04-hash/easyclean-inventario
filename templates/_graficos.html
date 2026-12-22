@@ -1,0 +1,29 @@
+{# Gráficos animados reutilizables. Uso: {% import '_graficos.html' as g %} {{ g.tanque(12.5, 20) }} #}
+
+{% macro tanque(litros, capacidad, titulo='', id='', tamano='') %}
+{% set pct = ((litros or 0) / capacidad * 100) if capacidad else 0 %}
+{% set pct = [[pct, 0]|max, 100]|min %}
+<div class="ec-grafico {{ tamano }}" {% if id %}id="{{ id }}"{% endif %}>
+  <div class="ec-tanque {{ 'ec-vacio' if pct <= 0 }}" style="--nivel: {{ '%.1f'|format(pct) }}%"
+       role="img" aria-label="{{ titulo }}: {{ '%.2f'|format(litros or 0) }} de {{ capacidad }} litros">
+    <div class="ec-liquido"><div class="ec-ola"></div><div class="ec-ola ec-ola-2"></div></div>
+    <div class="ec-marcas"><span></span><span></span><span></span></div>
+  </div>
+  <div class="ec-grafico-dato"><strong class="ec-litros">{{ '%.2f'|format(litros or 0)|replace('.00', '') }}</strong> / <span class="ec-capacidad">{{ capacidad|round(2) }}</span> L</div>
+  {% if titulo %}<div class="ec-grafico-titulo">{{ titulo }}</div>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro envase(pct, texto='', titulo='', id='') %}
+{% set pct = [[pct or 0, 0]|max, 100]|min %}
+<div class="ec-grafico" {% if id %}id="{{ id }}"{% endif %}>
+  <div class="ec-envase {{ 'ec-vacio' if pct <= 0 }}" style="--nivel: {{ pct }}%" role="img" aria-label="{{ titulo }} {{ pct }}%">
+    <div class="ec-tapa"></div>
+    <div class="ec-cuerpo">
+      <div class="ec-liquido ec-verde"><div class="ec-ola"></div><div class="ec-ola ec-ola-2"></div></div>
+    </div>
+  </div>
+  <div class="ec-grafico-dato"><strong>{{ pct }}%</strong>{% if texto %} · {{ texto }}{% endif %}</div>
+  {% if titulo %}<div class="ec-grafico-titulo">{{ titulo }}</div>{% endif %}
+</div>
+{% endmacro %}
