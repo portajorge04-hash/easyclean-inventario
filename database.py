@@ -80,7 +80,9 @@ class UnifiedDB:
     def _adapt(self, query):
         if not self._pg:
             return query
-        query = query.replace('?', '%s')
+        # psycopg2 interpreta '%' como marcador: un LIKE '%Etiqueta%' literal fallaba con
+        # "tuple index out of range". Se escapa antes de convertir los '?' en '%s'.
+        query = query.replace('%', '%%').replace('?', '%s')
         # INSERT OR IGNORE -> INSERT ... ON CONFLICT DO NOTHING
         if re.search(r'INSERT\s+OR\s+IGNORE', query, re.IGNORECASE):
             query = re.sub(r'INSERT\s+OR\s+IGNORE\s+INTO', 'INSERT INTO', query, flags=re.IGNORECASE)
@@ -1175,7 +1177,8 @@ def _mig_v007_grupos_y_envasado(db):
         db.commit()
 
     # 4. Crear Gamuza si no existe, copiando la fórmula de Material Textil
-    gamuza = db.execute("SELECT id FROM productos WHERE nombre=?", ('Gamuza',)).fetchone()
+    # Por nombre parecido: en producción el producto se llama "VELVET CLEAN GAMUZAS"
+    gamuza = db.execute("SELECT id FROM productos WHERE LOWER(nombre) LIKE ?", ('%gamuza%',)).fetchone()
     if not gamuza:
         db.execute("""
             INSERT INTO productos (nombre, tamano_envase_ml, litros_por_lote, unidades_por_lote,
@@ -1440,6 +1443,32 @@ def _mig_v016_conciliacion(db):
         db.rollback()  # La columna ya existe — en PostgreSQL hay que limpiar la transacción abortada
 
 
+def _mig_v017_desactivar_duplicados_gamuza(db):
+    """
+    En producción v013 falló (LIKE '%...%' sin escapar en PostgreSQL), así que v015 no vio
+    los empaques reales de Gamuza con categoría y creó 'Envase 110ml (Gamuza)' y
+    'Etiqueta Gamuza' vacíos. Si existen, están en 0, nunca se usaron y el producto ya
+    tiene otro empaque de esa categoría, se marcan 'Otro' para que no se descuenten.
+    No se borra nada.
+    """
+    for nombre, categoria in (('Envase 110ml (Gamuza)', 'Envase'), ('Etiqueta Gamuza', 'Etiqueta')):
+        for e in db.execute(
+            "SELECT id, producto_id, stock_actual FROM tipos_empaque WHERE nombre=? AND categoria=?", (nombre, categoria)
+        ).fetchall():
+            if e['producto_id'] is None or (e['stock_actual'] or 0) != 0:
+                continue
+            usado = sum(db.execute(f"SELECT COUNT(*) as n FROM {t} WHERE tipo_empaque_id=?", (e['id'],)).fetchone()['n']
+                        for t in ('compras_empaque', 'envasado_consumo_empaque', 'lote_consumo_empaque', 'movimientos_empaque'))
+            otro = db.execute(
+                "SELECT COUNT(*) as n FROM tipos_empaque WHERE producto_id=? AND categoria=? AND id != ?",
+                (e['producto_id'], categoria, e['id'])
+            ).fetchone()['n']
+            if usado == 0 and otro > 0:
+                print(f"[v017] {nombre} (#{e['id']}) duplicado vacío -> categoría 'Otro'")
+                db.execute("UPDATE tipos_empaque SET categoria='Otro' WHERE id=?", (e['id'],))
+    db.commit()
+
+
 MIGRACIONES = [
     ('v001_datos_iniciales',  _mig_v001_datos_iniciales),
     ('v002_articulos_bodega', _mig_v002_articulos_bodega),
@@ -1454,6 +1483,7 @@ MIGRACIONES = [
     ('v014_flujo_simplificado', _mig_v014_flujo_simplificado),
     ('v015_vincular_gamuza', _mig_v015_vincular_gamuza),
     ('v016_conciliacion', _mig_v016_conciliacion),
+    ('v017_desactivar_duplicados_gamuza', _mig_v017_desactivar_duplicados_gamuza),
 ]
 
 # ─── Guardia de datos (corre en CADA arranque) ────────────────────────────────
