@@ -59,13 +59,13 @@
             </div>
             <div class="col-sm-6">
               <label class="form-label small fw-semibold">
-                Núm. de Lotes
+                Litros mezclados
                 <span class="badge bg-warning text-dark ms-1" style="font-size:.65rem;font-weight:600">⚠ ajusta stock</span>
               </label>
-              <input type="number" name="num_lotes" id="numLotes" class="form-control form-control-sm"
-                     value="{{ lote['num_lotes'] }}" min="1" required>
+              <input type="number" name="litros_producidos" id="numLotes" class="form-control form-control-sm"
+                     value="{{ lote['litros_producidos'] or '' }}" step="0.01" min="0.01" required>
               <div class="form-text text-warning d-none" id="avisoStock">
-                ⚠ Al guardar se recalculará el consumo de MP y empaques.
+                ⚠ Al guardar se recalculará la materia prima en proporción a los litros.
               </div>
             </div>
             <div class="col-sm-6">

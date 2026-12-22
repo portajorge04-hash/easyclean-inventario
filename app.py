@@ -313,7 +313,27 @@ def convertir_unidad(cantidad, de, a):
         return cantidad * _FACTOR_UNIDAD[de] / _FACTOR_UNIDAD[a]
     return None
 
+def litros_y_factor(prod, litros_raw, num_lotes_raw=None):
+    """Litros a mezclar y factor sobre la fórmula (que está escrita para un lote de
+    litros_por_lote). 2 L de un producto de 5 L/lote = factor 0,4 de cada insumo.
+    Si no llegan litros, se usa el número de lotes (formularios antiguos)."""
+    por_lote = float(prod['litros_por_lote'] or 0)
+    try:
+        litros = float(str(litros_raw).replace(',', '.')) if litros_raw not in (None, '') else None
+    except ValueError:
+        litros = None
+    if litros is None:
+        try:
+            lotes = max(1, int(num_lotes_raw or 1))
+        except (TypeError, ValueError):
+            lotes = 1
+        litros = por_lote * lotes
+    if litros <= 0 or por_lote <= 0:
+        return None, None
+    return round(litros, 4), litros / por_lote
+
 def calcular_consumo(producto_id, num_lotes, db):
+    """num_lotes es el factor sobre la fórmula: puede ser fraccionario (ej. 0,4 = 2 L de un lote de 5 L)."""
     ingredientes = db.execute("""
         SELECT mp.id, mp.nombre, mp.unidad as unidad_stock,
                fi.cantidad, fi.unidad
@@ -647,16 +667,21 @@ def produccion_nueva():
         fecha = request.form['fecha_produccion']
         hora_inicio = request.form.get('hora_inicio', '')
         hora_fin = request.form.get('hora_fin', '')
-        num_lotes = int(request.form.get('num_lotes', 1))
         observaciones = request.form.get('observaciones', '')
         operarios_ids = request.form.getlist('operarios')
         forzar_negativo = es_admin() and request.form.get('forzar_stock_negativo') == 'on'
         retroactivo = es_admin() and request.form.get('retroactivo') == 'on'
 
         prod = db.execute("SELECT * FROM productos WHERE id=?", (producto_id,)).fetchone()
-        litros_producidos = round((prod['litros_por_lote'] or 0) * num_lotes, 4)
+        litros_producidos, factor = litros_y_factor(prod, request.form.get('litros'), request.form.get('num_lotes'))
+        if not litros_producidos:
+            flash('Escribe cuántos litros vas a mezclar (mayor que 0).', 'warning')
+            db.close()
+            return redirect(url_for('produccion_nueva'))
+        # num_lotes queda como dato informativo (lotes completos equivalentes, mínimo 1)
+        num_lotes = max(1, round(factor))
 
-        consumo = calcular_consumo(producto_id, num_lotes, db)
+        consumo = calcular_consumo(producto_id, factor, db)
 
         if retroactivo:
             if not observaciones.strip():
@@ -722,11 +747,11 @@ def produccion_nueva():
 
         if retroactivo:
             registrar_log(db, 'Nuevo lote (registro retroactivo, ajuste manual)', 'Producción',
-                          f'Lote {codigo} — {prod["nombre"]} × {num_lotes} ({litros_producidos} L) — '
+                          f'Lote {codigo} — {prod["nombre"]} {litros_producidos} L — '
                           f'consumo ajustado a mano por {session.get("nombre","")}: {observaciones}')
         else:
             registrar_log(db, 'Nuevo lote (mezcla)', 'Producción',
-                          f'Lote {codigo} — {prod["nombre"]} × {num_lotes} ({litros_producidos} L)')
+                          f'Lote {codigo} — {prod["nombre"]} {litros_producidos} L')
         db.commit()
         flash(f'Lote {codigo} mezclado correctamente ({litros_producidos} L). '
               f'Pasa por Control de Calidad antes de poder envasarlo.', 'success')
@@ -755,6 +780,27 @@ def formula_json(producto_id, num_lotes):
         'consumo': consumo,
         'litros_producidos': litros,
     })
+
+@app.route('/produccion/formula-litros/<int:producto_id>')
+def formula_litros_json(producto_id):
+    """Consumo de materia prima para los litros pedidos (?litros=2.5), proporcional a la fórmula."""
+    db = get_db()
+    prod = db.execute("SELECT * FROM productos WHERE id=?", (producto_id,)).fetchone()
+    if not prod:
+        db.close()
+        return jsonify({'error': 'Producto no encontrado'}), 404
+    litros, factor = litros_y_factor(prod, request.args.get('litros'))
+    if not litros:
+        db.close()
+        return jsonify({'consumo': [], 'litros_producidos': 0, 'litros_por_lote': prod['litros_por_lote'], 'factor': 0})
+    consumo = calcular_consumo(producto_id, factor, db)
+    for item in consumo:
+        mp = db.execute("SELECT stock_actual FROM materias_primas WHERE id=?", (item['mp_id'],)).fetchone()
+        item['stock_actual'] = mp['stock_actual'] if mp else 0
+        item['disponible'] = round((mp['stock_actual'] if mp else 0) - item['cantidad'], 4)
+    db.close()
+    return jsonify({'consumo': consumo, 'litros_producidos': litros,
+                    'litros_por_lote': prod['litros_por_lote'], 'factor': round(factor, 4)})
 
 FASES_LOTE = ['Control Calidad', 'Aprobado']
 FASES_ENVASADO = ['Envasado', 'Etiquetado', 'Almacenado']
@@ -828,18 +874,26 @@ def editar_lote(lote_id):
         nueva_fecha       = request.form['fecha_produccion']
         nueva_hora_inicio = request.form.get('hora_inicio', '')
         nueva_hora_fin    = request.form.get('hora_fin', '')
-        nuevo_num_lotes   = int(request.form.get('num_lotes', lote['num_lotes']))
         nuevas_obs        = request.form.get('observaciones', '')
         nuevos_operarios  = request.form.getlist('operarios')
+        prod = db.execute("SELECT * FROM productos WHERE id=?", (lote['producto_id'],)).fetchone()
+        litros_actuales = lote['litros_producidos'] or round((prod['litros_por_lote'] or 0) * (lote['num_lotes'] or 1), 4)
+        nuevos_litros, factor = litros_y_factor(prod, request.form.get('litros_producidos', litros_actuales))
+        if not nuevos_litros:
+            flash('Los litros mezclados deben ser mayores que 0.', 'warning')
+            db.close()
+            return redirect(url_for('editar_lote', lote_id=lote_id))
+        cambio_litros = abs(nuevos_litros - litros_actuales) > 0.0001
+        nuevo_num_lotes = max(1, round(factor)) if cambio_litros else lote['num_lotes']
 
-        if tiene_sesiones and nuevo_num_lotes != lote['num_lotes']:
-            flash('Ya se registraron sesiones de envasado desde este lote — no se puede cambiar la cantidad '
-                  'mezclada. Elimina esas sesiones primero si necesitas corregir el número de lotes.', 'danger')
+        if tiene_sesiones and cambio_litros:
+            flash('Ya se registraron sesiones de envasado desde este lote — no se pueden cambiar los litros '
+                  'mezclados. Elimina esas sesiones primero si necesitas corregirlos.', 'danger')
             db.close()
             return redirect(url_for('editar_lote', lote_id=lote_id))
 
-        # Ajuste de stock e inventario de litros solo si cambió num_lotes (y no hay envasados aún)
-        if nuevo_num_lotes != lote['num_lotes']:
+        # Ajuste de stock e inventario de litros solo si cambiaron los litros (y no hay envasados aún)
+        if cambio_litros:
             # Revertir consumo de MP original
             for c in db.execute(
                 "SELECT materia_prima_id, cantidad_usada FROM lote_consumo_mp WHERE lote_id=?",
@@ -850,7 +904,7 @@ def editar_lote(lote_id):
                     (c['cantidad_usada'], c['materia_prima_id'])
                 )
             # Calcular y aplicar nuevo consumo de MP
-            nuevo_consumo = calcular_consumo(lote['producto_id'], nuevo_num_lotes, db)
+            nuevo_consumo = calcular_consumo(lote['producto_id'], factor, db)
             db.execute("DELETE FROM lote_consumo_mp WHERE lote_id=?", (lote_id,))
             for item in nuevo_consumo:
                 db.execute(
@@ -861,8 +915,6 @@ def editar_lote(lote_id):
                     "UPDATE materias_primas SET stock_actual = stock_actual - ? WHERE id=?",
                     (item['cantidad'], item['mp_id'])
                 )
-            prod = db.execute("SELECT litros_por_lote FROM productos WHERE id=?", (lote['producto_id'],)).fetchone()
-            nuevos_litros = round((prod['litros_por_lote'] or 0) * nuevo_num_lotes, 4)
         else:
             nuevos_litros = lote['litros_producidos']
 

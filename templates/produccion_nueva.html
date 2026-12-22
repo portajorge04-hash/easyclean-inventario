@@ -16,19 +16,20 @@
               <select name="producto_id" id="producto_id" class="form-select" required>
                 <option value="">— Seleccionar —</option>
                 {% for p in productos %}
-                <option value="{{ p['id'] }}">{{ p['nombre'] }} ({{ p['litros_por_lote'] }} L / lote)</option>
+                <option value="{{ p['id'] }}" data-litros-lote="{{ p['litros_por_lote'] }}">{{ p['nombre'] }} (fórmula para {{ p['litros_por_lote'] }} L)</option>
                 {% endfor %}
               </select>
             </div>
-            <div class="col-md-3">
-              <label class="form-label fw-semibold">Número de Lotes <span class="text-danger">*</span></label>
-              <input type="number" name="num_lotes" id="num_lotes" class="form-control" value="1" min="1" required>
-            </div>
-            <div class="col-md-3">
-              <label class="form-label fw-semibold">Litros a Mezclar</label>
-              <input type="text" class="form-control bg-light" id="litros_estimados" readonly placeholder="Auto">
+            <div class="col-md-6">
+              <label class="form-label fw-semibold">Litros a mezclar <span class="text-danger">*</span></label>
+              <div class="input-group">
+                <input type="number" name="litros" id="litros" class="form-control" step="0.01" min="0.01" required placeholder="Elige el producto">
+                <span class="input-group-text">L</span>
+              </div>
+              <div class="d-flex flex-wrap gap-1 mt-1" id="atajos-litros"></div>
             </div>
           </div>
+          <div class="alert alert-info py-2 small mb-3" id="hint-proporcion" style="display:none"></div>
 
           <div class="row g-3 mb-3">
             <div class="col-md-4">
@@ -123,7 +124,7 @@
   <div class="col-lg-4">
     <div class="card" id="card-formula" style="display:none">
       <div class="card-body">
-        <h6 class="card-title"><i class="bi bi-flask me-1"></i>Fórmula de Referencia</h6>
+        <h6 class="card-title"><i class="bi bi-flask me-1"></i>Fórmula <span id="formula-titulo"></span></h6>
         <div id="formula-contenido" class="small text-muted">Selecciona un producto</div>
       </div>
     </div>
@@ -145,7 +146,7 @@
 {% block scripts %}
 <script>
 const productoSelect = document.getElementById('producto_id');
-const numLotesInput = document.getElementById('num_lotes');
+const litrosInput = document.getElementById('litros');
 const retroactivoChk = document.getElementById('retroactivo');
 let ultimoConsumo = [];
 
@@ -197,33 +198,73 @@ function renderTablaMp() {
   }
 }
 
+function litrosPorLote() {
+  const opt = productoSelect.options[productoSelect.selectedIndex];
+  return opt && opt.dataset.litrosLote ? parseFloat(opt.dataset.litrosLote) : 0;
+}
+
+// Botones rápidos: 1, 2 y 3 L para productos de lote pequeño (ej. Icon White), y lote completo / doble
+function pintarAtajos() {
+  const cont = document.getElementById('atajos-litros');
+  const porLote = litrosPorLote();
+  cont.innerHTML = '';
+  if (!porLote) return;
+  const opciones = [];
+  if (porLote <= 10) [1, 2, 3].filter(l => l < porLote).forEach(l => opciones.push([l, l + ' L']));
+  else opciones.push([porLote / 2, 'Medio lote (' + (porLote / 2) + ' L)']);
+  opciones.push([porLote, 'Lote completo (' + porLote + ' L)']);
+  opciones.push([porLote * 2, '2 lotes (' + porLote * 2 + ' L)']);
+  opciones.forEach(([litros, texto]) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn btn-sm btn-outline-primary';
+    b.textContent = texto;
+    b.onclick = () => { litrosInput.value = litros; actualizarFormula(); };
+    cont.appendChild(b);
+  });
+}
+
 async function actualizarFormula() {
   const pid = productoSelect.value;
-  const nl = numLotesInput.value || 1;
-  if (!pid) return;
+  const litros = parseFloat(litrosInput.value || 0);
+  const hint = document.getElementById('hint-proporcion');
+  if (!pid || !(litros > 0)) { hint.style.display = 'none'; return; }
 
-  const res = await fetch(`/produccion/formula/${pid}/${nl}`);
+  const res = await fetch(`/produccion/formula-litros/${pid}?litros=${encodeURIComponent(litros)}`);
   const data = await res.json();
   ultimoConsumo = data.consumo;
 
-  document.getElementById('litros_estimados').value = data.litros_producidos + ' L';
+  const pct = Math.round(data.factor * 1000) / 10;
+  hint.style.display = 'block';
+  hint.innerHTML = `<i class="bi bi-calculator me-1"></i>Vas a mezclar <strong>${data.litros_producidos} L</strong>. ` +
+    `La fórmula está escrita para <strong>${data.litros_por_lote} L</strong>, así que cada insumo se descuenta al ` +
+    `<strong>${pct}%</strong> de lo que dice la fórmula.`;
   renderTablaMp();
 
-  // Fórmula lateral
+  // Fórmula lateral: ajustada a los litros elegidos, con la receta base debajo como referencia
   const card = document.getElementById('card-formula');
   const cont = document.getElementById('formula-contenido');
+  const redondear = v => Math.round(v * 1000) / 1000;
   card.style.display = 'block';
+  document.getElementById('formula-titulo').textContent = `para ${data.litros_producidos} L`;
   cont.innerHTML = data.consumo.map(i =>
     `<div class="d-flex justify-content-between py-1 border-bottom">
       <span>${i.nombre}</span>
-      <strong>${i.cantidad_formula} ${i.unidad_formula}</strong>
+      <span class="text-end">
+        <strong class="text-dark">${redondear(i.cantidad_formula * data.factor)} ${i.unidad_formula}</strong>
+        ${data.factor !== 1 ? `<br><small>base ${data.litros_por_lote} L: ${i.cantidad_formula} ${i.unidad_formula}</small>` : ''}
+      </span>
     </div>`
   ).join('');
 }
 
-productoSelect.addEventListener('change', actualizarFormula);
-numLotesInput.addEventListener('change', actualizarFormula);
-numLotesInput.addEventListener('input', actualizarFormula);
+productoSelect.addEventListener('change', () => {
+  // Por defecto, el lote completo; se puede cambiar a cualquier cantidad de litros
+  litrosInput.value = litrosPorLote() || '';
+  pintarAtajos();
+  actualizarFormula();
+});
+litrosInput.addEventListener('input', actualizarFormula);
 
 if (retroactivoChk) {
   retroactivoChk.addEventListener('change', () => {
