@@ -3,20 +3,40 @@
 {% block page_title %}Inventario — Empaques y Envases{% endblock %}
 
 {% block content %}
+{% set es_admin = session.get('rol') == 'admin' %}
 <div class="row g-3">
   <div class="col-lg-8">
+    {% if es_admin %}
+    <div class="d-flex gap-2 mb-3">
+      <button class="btn btn-sm text-white" style="background:var(--ec-sky)" onclick="abrirMovimiento('Entrada')">
+        <i class="bi bi-box-arrow-in-down me-1"></i>Registrar Entrada
+      </button>
+      <button class="btn btn-sm" style="background:var(--ec-accent)" onclick="abrirMovimiento('Salida')">
+        <i class="bi bi-box-arrow-up me-1"></i>Registrar Salida
+      </button>
+    </div>
+    {% endif %}
     <div class="card">
       <div class="card-body p-0">
         <div class="table-responsive">
           <table class="table table-hover mb-0">
             <thead>
-              <tr><th>Empaque / Envase</th><th>Producto</th><th>Stock</th><th>Mínimo</th><th>Estado</th><th>Ajustar</th></tr>
+              <tr><th>Empaque / Envase</th><th>Producto</th><th>Se descuenta</th><th>Stock</th><th>Mínimo</th><th>Estado</th>{% if es_admin %}<th></th>{% endif %}</tr>
             </thead>
             <tbody>
               {% for emp in empaques %}
               <tr class="{{ 'stock-bajo' if emp['stock_actual'] <= emp['stock_minimo'] else '' }}">
                 <td><strong>{{ emp['nombre'] }}</strong></td>
                 <td style="font-size:.82rem" class="text-muted">{{ emp['producto_nombre'] or 'General' }}</td>
+                <td style="font-size:.78rem">
+                  {% if not emp['producto_id'] or emp['categoria'] == 'Otro' %}
+                    <span class="text-muted">Manual</span>
+                  {% elif emp['categoria'] == 'Etiqueta' %}
+                    <span class="badge bg-info text-dark">Al etiquetar</span>
+                  {% else %}
+                    <span class="badge bg-secondary">Al envasar</span>
+                  {% endif %}
+                </td>
                 <td>
                   <span class="{{ 'text-danger fw-bold' if emp['stock_actual'] <= emp['stock_minimo'] else 'fw-bold' }}">
                     {{ emp['stock_actual'] }}
@@ -32,12 +52,20 @@
                     <span class="badge bg-success">OK</span>
                   {% endif %}
                 </td>
-                <td>
-                  <button class="btn btn-sm btn-outline-primary"
-                    onclick="abrirAjuste({{ emp['id'] }}, '{{ emp['nombre'] }}', {{ emp['stock_actual'] }})">
-                    <i class="bi bi-pencil"></i>
-                  </button>
+                {% if es_admin %}
+                <td class="text-nowrap">
+                  <button class="btn btn-sm btn-outline-success" title="Entrada"
+                    onclick="abrirMovimiento('Entrada', {{ emp['id'] }})"><i class="bi bi-plus-lg"></i></button>
+                  <button class="btn btn-sm btn-outline-warning" title="Salida"
+                    onclick="abrirMovimiento('Salida', {{ emp['id'] }})"><i class="bi bi-dash-lg"></i></button>
+                  <button class="btn btn-sm btn-outline-primary" title="Ajustar por conteo físico"
+                    onclick='abrirAjuste({{ emp["id"] }}, {{ emp["nombre"]|tojson }}, {{ emp["stock_actual"] }})'>
+                    <i class="bi bi-clipboard-check"></i></button>
+                  <button class="btn btn-sm btn-outline-secondary" title="Editar empaque"
+                    onclick='abrirEditar({{ emp["id"] }}, {{ emp["nombre"]|tojson }}, {{ (emp["producto_id"] or "")|tojson }}, {{ (emp["categoria"] or "Envase")|tojson }}, {{ emp["stock_minimo"] }})'>
+                    <i class="bi bi-gear"></i></button>
                 </td>
+                {% endif %}
               </tr>
               {% endfor %}
             </tbody>
@@ -45,9 +73,47 @@
         </div>
       </div>
     </div>
+
+    <div class="card mt-3">
+      <div class="card-header bg-white">
+        <h6 class="mb-0"><i class="bi bi-clock-history me-1"></i>Últimos movimientos de empaques</h6>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-sm table-hover mb-0">
+          <thead>
+            <tr><th>Fecha</th><th>Empaque</th><th>Tipo</th><th class="text-center">Cant.</th><th class="text-center">Stock</th><th>Motivo / Ref.</th><th>Responsable</th></tr>
+          </thead>
+          <tbody>
+            {% for m in movimientos %}
+            <tr>
+              <td style="font-size:.8rem;white-space:nowrap">{{ m['fecha'] }}</td>
+              <td style="font-size:.82rem">{{ m['empaque_nombre'] }}</td>
+              <td>
+                {% if m['tipo'] == 'Entrada' %}<span class="badge bg-success">Entrada</span>
+                {% elif m['tipo'] == 'Salida' %}<span class="badge bg-warning text-dark">Salida</span>
+                {% elif m['tipo'] == 'Consumo' %}<span class="badge bg-secondary">Consumo</span>
+                {% else %}<span class="badge bg-light text-dark border">{{ m['tipo'] }}</span>{% endif %}
+              </td>
+              <td class="text-center fw-bold {{ 'text-success' if m['cantidad'] > 0 else 'text-danger' }}">
+                {{ '+' if m['cantidad'] > 0 }}{{ m['cantidad'] }}
+              </td>
+              <td class="text-center text-muted">{{ m['stock_resultante'] if m['stock_resultante'] is not none else '—' }}</td>
+              <td style="font-size:.82rem" class="text-muted">
+                {{ m['motivo'] or '—' }}{% if m['referencia'] %} · {{ m['referencia'] }}{% endif %}
+              </td>
+              <td style="font-size:.82rem" class="text-muted">{{ m['responsable'] or '—' }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="7" class="text-center py-3 text-muted">Sin movimientos registrados aún</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <div class="col-lg-4">
+    {% if es_admin %}
     <div class="card">
       <div class="card-body">
         <h6 class="card-title mb-3"><i class="bi bi-plus-circle me-1"></i>Nuevo Tipo de Empaque</h6>
@@ -59,9 +125,17 @@
           <div class="mb-2">
             <label class="form-label small">Producto</label>
             <select name="producto_id" class="form-select form-select-sm">
-              <option value="">General</option>
+              <option value="">General (no se descuenta solo)</option>
               {% for p in productos %}
               <option value="{{ p['id'] }}">{{ p['nombre'] }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="mb-2">
+            <label class="form-label small">¿Cuándo se descuenta?</label>
+            <select name="categoria" class="form-select form-select-sm">
+              {% for cat, desc in categorias.items() %}
+              <option value="{{ cat }}">{{ cat }} — {{ desc }}</option>
               {% endfor %}
             </select>
           </div>
@@ -73,31 +147,104 @@
         </form>
       </div>
     </div>
+    {% endif %}
     <div class="card mt-3">
       <div class="card-body">
         <h6 class="card-title"><i class="bi bi-bag-plus me-1"></i>Registrar Compra</h6>
         <a href="/compras/empaques" class="btn btn-outline-primary btn-sm w-100">
           <i class="bi bi-plus me-1"></i>Compra de Empaques
         </a>
+        <small class="text-muted d-block mt-2">
+          Las compras suman al stock automáticamente. Usa "Registrar Entrada" solo para ingresos sin factura
+          (devoluciones, traslados).
+        </small>
+      </div>
+    </div>
+    <div class="card mt-3">
+      <div class="card-body small text-muted">
+        <h6 class="card-title text-dark"><i class="bi bi-info-circle me-1"></i>Descuento automático</h6>
+        Al registrar una <strong>sesión de envasado</strong> se descuentan los empaques "Al envasar" del producto
+        (envase, tapa, subtapa) por cada unidad envasada. Al avanzar a <strong>Etiquetado</strong> se descuentan
+        las etiquetas. Los empaques "General" o "Manual" solo cambian con entradas, salidas o ajustes.
       </div>
     </div>
   </div>
 </div>
 
-<!-- Modal -->
+{% if es_admin %}
+<!-- Modal Entrada / Salida -->
+<div class="modal fade" id="modalMovimiento" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <form method="POST" action="/inventario/empaques/movimiento">
+        <input type="hidden" name="tipo" id="mov_tipo">
+        <div class="modal-header" id="mov_header">
+          <h6 class="modal-title" id="mov_titulo"></h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Empaque <span class="text-danger">*</span></label>
+            <select name="emp_id" id="mov_emp_id" class="form-select" required>
+              <option value="">Selecciona…</option>
+              {% for emp in empaques %}
+              <option value="{{ emp['id'] }}">{{ emp['nombre'] }} — stock: {{ emp['stock_actual'] }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="row g-2 mb-3">
+            <div class="col-6">
+              <label class="form-label small fw-semibold">Cantidad <span class="text-danger">*</span></label>
+              <input type="number" name="cantidad" class="form-control" min="1" required>
+            </div>
+            <div class="col-6">
+              <label class="form-label small fw-semibold">Fecha</label>
+              <input type="date" name="fecha" class="form-control" value="{{ hoy }}">
+            </div>
+          </div>
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Motivo</label>
+            <select name="motivo" id="mov_motivo" class="form-select"></select>
+          </div>
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Referencia</label>
+            <input type="text" name="referencia" class="form-control" placeholder="Remisión, destino, proveedor…">
+          </div>
+          <div class="mb-2">
+            <label class="form-label small fw-semibold">Observaciones</label>
+            <textarea name="observaciones" class="form-control" rows="2"></textarea>
+          </div>
+          <div class="form-check" id="mov_forzar_wrap">
+            <input class="form-check-input" type="checkbox" name="forzar_stock_negativo" id="mov_forzar">
+            <label class="form-check-label small" for="mov_forzar">Permitir stock negativo (el stock del sistema está desactualizado)</label>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+          <button class="btn btn-primary">Guardar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Modal Ajuste -->
 <div class="modal fade" id="modalAjuste" tabindex="-1">
   <div class="modal-dialog modal-sm">
     <div class="modal-content">
       <form method="POST" action="/inventario/empaques/ajuste">
         <div class="modal-header">
-          <h6 class="modal-title">Ajustar Stock</h6>
+          <h6 class="modal-title">Ajustar por conteo físico</h6>
           <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
         </div>
         <div class="modal-body">
           <input type="hidden" name="emp_id" id="ajuste_emp_id">
           <p class="mb-2"><strong id="ajuste_emp_nombre"></strong></p>
-          <label class="form-label small">Nuevo stock (unidades)</label>
-          <input type="number" name="nuevo_stock" id="ajuste_stock" class="form-control" required>
+          <label class="form-label small">Stock contado (unidades)</label>
+          <input type="number" name="nuevo_stock" id="ajuste_stock" class="form-control mb-2" required>
+          <label class="form-label small">Observaciones</label>
+          <input type="text" name="observaciones" class="form-control form-control-sm" placeholder="Ej: conteo 22/12">
+          <small class="text-muted d-block mt-2">La diferencia queda registrada en el historial.</small>
         </div>
         <div class="modal-footer">
           <button class="btn btn-primary btn-sm w-100">Guardar</button>
@@ -106,15 +253,86 @@
     </div>
   </div>
 </div>
+
+<!-- Modal Editar -->
+<div class="modal fade" id="modalEditar" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <form method="POST" id="editar_form">
+        <div class="modal-header">
+          <h6 class="modal-title">Editar empaque</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <div class="mb-2">
+            <label class="form-label small">Nombre</label>
+            <input type="text" name="nombre" id="editar_nombre" class="form-control form-control-sm" required>
+          </div>
+          <div class="mb-2">
+            <label class="form-label small">Producto</label>
+            <select name="producto_id" id="editar_producto" class="form-select form-select-sm">
+              <option value="">General (no se descuenta solo)</option>
+              {% for p in productos %}
+              <option value="{{ p['id'] }}">{{ p['nombre'] }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="mb-2">
+            <label class="form-label small">¿Cuándo se descuenta?</label>
+            <select name="categoria" id="editar_categoria" class="form-select form-select-sm">
+              {% for cat, desc in categorias.items() %}
+              <option value="{{ cat }}">{{ cat }} — {{ desc }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="mb-2">
+            <label class="form-label small">Stock Mínimo (uds)</label>
+            <input type="number" name="stock_minimo" id="editar_minimo" class="form-control form-control-sm">
+          </div>
+          <small class="text-muted">El stock no se edita aquí: usa Entrada, Salida o Ajuste.</small>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-primary btn-sm w-100">Guardar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
 {% endblock %}
 
 {% block scripts %}
 <script>
+const MOTIVOS = {
+  Entrada: ['Devolución', 'Traslado desde otra bodega', 'Préstamo devuelto', 'Otro'],
+  Salida: ['Uso fuera de producción', 'Daño / merma', 'Traslado', 'Préstamo', 'Otro'],
+};
+function abrirMovimiento(tipo, empId) {
+  document.getElementById('mov_tipo').value = tipo;
+  const esEntrada = tipo === 'Entrada';
+  document.getElementById('mov_titulo').textContent = esEntrada ? 'Registrar Entrada de empaques' : 'Registrar Salida de empaques';
+  const header = document.getElementById('mov_header');
+  header.style.background = esEntrada ? 'var(--ec-sky)' : 'var(--ec-accent)';
+  header.classList.toggle('text-white', esEntrada);
+  document.getElementById('mov_motivo').innerHTML = MOTIVOS[tipo].map(m => `<option>${m}</option>`).join('');
+  document.getElementById('mov_forzar_wrap').style.display = esEntrada ? 'none' : '';
+  document.getElementById('mov_forzar').checked = false;
+  document.getElementById('mov_emp_id').value = empId || '';
+  new bootstrap.Modal(document.getElementById('modalMovimiento')).show();
+}
 function abrirAjuste(id, nombre, stock) {
   document.getElementById('ajuste_emp_id').value = id;
   document.getElementById('ajuste_emp_nombre').textContent = nombre;
   document.getElementById('ajuste_stock').value = stock;
   new bootstrap.Modal(document.getElementById('modalAjuste')).show();
+}
+function abrirEditar(id, nombre, productoId, categoria, minimo) {
+  document.getElementById('editar_form').action = '/inventario/empaques/' + id + '/editar';
+  document.getElementById('editar_nombre').value = nombre;
+  document.getElementById('editar_producto').value = productoId;
+  document.getElementById('editar_categoria').value = categoria;
+  document.getElementById('editar_minimo').value = minimo;
+  new bootstrap.Modal(document.getElementById('modalEditar')).show();
 }
 </script>
 {% endblock %}

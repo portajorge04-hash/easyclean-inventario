@@ -38,13 +38,13 @@
             <select name="lote_id" id="lote_id" class="form-select" required>
               <option value="">— Seleccionar —</option>
               {% for l in lotes %}
-              <option value="{{ l['id'] }}">{{ l['codigo_lote'] }} — {{ l['producto_nombre'] }} ({{ l['litros_disponibles'] }} L disponibles)</option>
+              <option value="{{ l['id'] }}" {{ 'selected' if l['id'] == lote_sel }}>{{ l['codigo_lote'] }} — {{ l['producto_nombre'] }} ({{ l['litros_disponibles'] }} L disponibles)</option>
               {% endfor %}
               {% if not lotes %}
               <option value="" disabled>No hay lotes aprobados con litros disponibles</option>
               {% endif %}
             </select>
-            <div class="form-text">Solo se muestran lotes ya aprobados en Control de Calidad, con litros por envasar.</div>
+            <div class="form-text">Solo aparecen lotes aprobados en calidad que no se han cerrado. ¿Aparece uno que ya se terminó? Ciérralo desde <a href="/pendientes#paso-envasar">Pendientes</a>.</div>
           </div>
 
           <!-- Paso 3: producto a envasar -->
@@ -66,6 +66,13 @@
               <input type="number" min="0" step="1" name="unidades_envasadas" id="unidades_envasadas" class="form-control" required>
               <div class="form-text" id="hint-unidades"></div>
             </div>
+          </div>
+
+          <div class="form-check mb-3" id="seccion-cerrar" style="display:none">
+            <input class="form-check-input" type="checkbox" name="cerrar_lote" id="cerrar_lote">
+            <label class="form-check-label" for="cerrar_lote">
+              <strong>Con esta sesión el lote quedó vacío</strong> — cerrarlo (lo que sobre se guarda como merma)
+            </label>
           </div>
 
           <!-- Paso 5: empaques (automático) -->
@@ -91,7 +98,7 @@
             </div>
             <div class="col-md-4">
               <label class="form-label fw-semibold">Hora Inicio</label>
-              <input type="time" name="hora_inicio" class="form-control">
+              <input type="time" name="hora_inicio" class="form-control" value="{{ ahora_hora }}">
             </div>
             <div class="col-md-4">
               <label class="form-label fw-semibold">Hora Fin</label>
@@ -204,9 +211,24 @@ loteSelect.addEventListener('change', async () => {
   document.getElementById('hint-litros').textContent =
     `Disponible en el lote: ${datosActuales.litros_disponibles} L · Espacio libre en el tanque: ${datosActuales.espacio_tanque} L (máx. a agregar ahora: ${espacio.toFixed(2)} L)`;
   litrosInput.max = espacio;
+  litrosInput.value = espacio > 0 ? espacio.toFixed(2) : '';
+  document.getElementById('seccion-cerrar').style.display = 'block';
 
+  // Si solo hay un producto compatible, elegirlo de una vez
+  if (datosActuales.productos.length === 1) productoSelect.value = datosActuales.productos[0].id;
+  actualizarCierre();
+  actualizarUnidadesEstimadas();
   actualizarEmpaques();
 });
+
+// Sugerir cerrar el lote cuando se pasa todo lo que queda
+function actualizarCierre() {
+  if (!datosActuales) return;
+  const litros = parseFloat(litrosInput.value || 0);
+  document.getElementById('cerrar_lote').checked = litros >= datosActuales.litros_disponibles - 0.01;
+}
+litrosInput.addEventListener('input', actualizarCierre);
+if (loteSelect.value) loteSelect.dispatchEvent(new Event('change'));
 
 productoSelect.addEventListener('change', () => {
   actualizarUnidadesEstimadas();

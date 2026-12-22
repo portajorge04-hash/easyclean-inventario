@@ -4,108 +4,85 @@
 
 {% block content %}
 
-<!-- Stepper de 3 fases -->
+<!-- Dónde va esta sesión -->
 <div class="card mb-3">
   <div class="card-body py-3 px-4">
-    <p class="text-muted fw-bold mb-3" style="font-size:.72rem;letter-spacing:1px;text-transform:uppercase">
-      <i class="bi bi-diagram-3 me-1"></i>Trazabilidad de esta Sesión
-    </p>
-
-    {% set fases = ['Envasado', 'Etiquetado', 'Almacenado'] %}
-    {% set cantidades = [sesion['unidades_envasadas'], sesion['unidades_etiquetadas'], sesion['unidades_almacenadas']] %}
-    {% set fechas = [sesion['fecha_envasado'], sesion['fecha_etiquetado'], sesion['fecha_almacenamiento']] %}
-    {% set fase_idx = fases.index(sesion['fase_actual']) if sesion['fase_actual'] in fases else 0 %}
-
-    <div class="d-flex align-items-start position-relative mb-3">
-      <div class="position-absolute" style="height:3px;background:#dee2e6;top:19px;left:16%;right:16%;z-index:0;"></div>
-      {% set iconos = ['bi-droplet-half', 'bi-tag', 'bi-box-seam'] %}
-      {% for fase in fases %}
-      {% set i = loop.index0 %}
-      {% set done = cantidades[i] is not none %}
-      {% set active = i == fase_idx and not done %}
-      <div class="text-center flex-fill position-relative" style="z-index:1">
-        <div class="mx-auto rounded-circle d-flex align-items-center justify-content-center mb-1"
-             style="width:38px;height:38px;font-size:.95rem;
-             {% if done %}background:#198754;color:#fff;
-             {% elif active %}border:2.5px solid #0d6efd;color:#0d6efd;background:#fff;
-             {% else %}background:#e9ecef;color:#adb5bd;{% endif %}">
-          {% if done %}<i class="bi bi-check-lg"></i>{% else %}<i class="bi {{ iconos[i] }}"></i>{% endif %}
-        </div>
-        <div style="font-size:.73rem;font-weight:{{ '700' if active else '500' }};color:{% if done %}#198754{% elif active %}#0d6efd{% else %}#adb5bd{% endif %}">{{ fase }}</div>
-        {% if cantidades[i] is not none %}
-        <div style="font-size:.8rem;font-weight:700">{{ cantidades[i] }} uds</div>
-        <div style="font-size:.63rem;color:#6c757d">{{ fechas[i] }}</div>
-        {% endif %}
-      </div>
-      {% endfor %}
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+      <p class="text-muted fw-bold mb-0" style="font-size:.72rem;letter-spacing:1px;text-transform:uppercase">
+        <i class="bi bi-diagram-3 me-1"></i>¿Dónde va esta sesión?
+      </p>
+      {% if est.terminada %}
+        <span class="badge bg-success px-3 py-2"><i class="bi bi-check-circle me-1"></i>Terminada — todo registrado</span>
+      {% else %}
+        <span class="badge bg-warning text-dark px-3 py-2">En proceso · {{ est.pct }}%</span>
+      {% endif %}
     </div>
+    <div class="row text-center g-2 mb-2">
+      <div class="col-3"><div class="fw-bold fs-5">{{ est.envasadas }}</div><div class="small text-muted">Envasadas</div></div>
+      <div class="col-3"><div class="fw-bold fs-5">{{ est.etiquetadas }}</div><div class="small text-muted">Etiquetadas</div></div>
+      <div class="col-3"><div class="fw-bold fs-5 text-success">{{ est.almacenadas }}</div><div class="small text-muted">En producto terminado</div></div>
+      <div class="col-3"><div class="fw-bold fs-5 {{ 'text-danger' if est.merma }}">{{ est.merma }}</div><div class="small text-muted">Dañadas</div></div>
+    </div>
+    <div class="progress mb-2" style="height:8px"><div class="progress-bar bg-success" style="width:{{ est.pct }}%"></div></div>
+    {% if not est.terminada %}
+    <p class="small mb-3">Falta: <strong>{{ est.por_etiquetar }}</strong> por etiquetar y <strong>{{ est.por_almacenar }}</strong> etiquetadas por guardar.</p>
 
     {% if es_operario_o_admin %}
-      {% if sesion['fase_actual'] == 'Envasado' %}
-      <form method="POST" action="/envasado/{{ sesion['id'] }}/avanzar-fase" class="row g-2 justify-content-center align-items-end">
-        <div class="col-auto">
-          <label class="form-label small mb-1">Unidades realmente etiquetadas</label>
-          <input type="number" name="cantidad" class="form-control form-control-sm" min="0" required
-                 placeholder="{{ sesion['unidades_envasadas'] }} envasadas">
-        </div>
-        {% if es_admin %}
-        <div class="col-auto form-check mb-1">
-          <input class="form-check-input" type="checkbox" name="forzar_stock_negativo" id="fneg1">
-          <label class="form-check-label small text-danger" for="fneg1">Forzar si no hay etiquetas suficientes</label>
-        </div>
-        {% endif %}
-        <div class="col-auto">
-          <button type="submit" class="btn btn-primary btn-sm"><i class="bi bi-arrow-right-circle me-1"></i>Completar Etiquetado</button>
-        </div>
-      </form>
-      {% elif sesion['fase_actual'] == 'Etiquetado' %}
-      <form method="POST" action="/envasado/{{ sesion['id'] }}/avanzar-fase" class="row g-2 justify-content-center align-items-end">
-        <div class="col-auto">
-          <label class="form-label small mb-1">Unidades realmente almacenadas (ingresadas a bodega)</label>
-          <input type="number" name="cantidad" class="form-control form-control-sm" min="0" required
-                 placeholder="{{ sesion['unidades_etiquetadas'] }} etiquetadas">
-        </div>
-        <div class="col-auto">
-          <button type="submit" class="btn btn-primary btn-sm"><i class="bi bi-arrow-right-circle me-1"></i>Completar Almacenamiento</button>
-        </div>
-      </form>
-      {% else %}
-      <div class="text-center"><span class="badge bg-success px-3 py-2"><i class="bi bi-check-circle me-1"></i>Trazabilidad completa</span></div>
+    <form method="POST" action="/envasado/{{ sesion['id'] }}/avance" class="row g-2 align-items-end" id="formAvance">
+      <div class="col-6 col-md-2">
+        <label class="form-label small mb-1">Etiquetadas hoy</label>
+        <input type="number" name="etiquetadas" id="av_etiq" class="form-control form-control-sm" min="0" max="{{ est.por_etiquetar }}" placeholder="0">
+      </div>
+      <div class="col-6 col-md-2">
+        <label class="form-label small mb-1">Guardadas hoy</label>
+        <input type="number" name="almacenadas" id="av_alm" class="form-control form-control-sm" min="0" placeholder="0">
+      </div>
+      <div class="col-6 col-md-2">
+        <label class="form-label small mb-1">Dañadas</label>
+        <input type="number" name="merma" class="form-control form-control-sm" min="0" placeholder="0">
+      </div>
+      <div class="col-6 col-md-3">
+        <label class="form-label small mb-1">Nota (opcional)</label>
+        <input type="text" name="observaciones" class="form-control form-control-sm">
+      </div>
+      <div class="col-12 col-md-3 d-flex gap-1">
+        <button class="btn btn-primary btn-sm flex-grow-1"><i class="bi bi-save me-1"></i>Guardar avance</button>
+        <button type="button" class="btn btn-outline-success btn-sm" id="av_todo" title="Llenar con todo lo que falta">Todo</button>
+      </div>
+      {% if es_admin %}
+      <div class="col-12 form-check ms-1">
+        <input class="form-check-input" type="checkbox" name="forzar_stock_negativo" id="fneg1">
+        <label class="form-check-label small text-danger" for="fneg1">Forzar si no hay etiquetas suficientes en el sistema</label>
+      </div>
       {% endif %}
+    </form>
+    <small class="text-muted d-block mt-2">Se puede hacer por partes: escribe solo lo que hiciste hoy. Lo guardado suma al stock de producto terminado.</small>
+    {% endif %}
     {% endif %}
   </div>
 </div>
 
-<!-- Panel de diferencias -->
-{% if d_etiq is not none or d_alm is not none %}
+{% if avances %}
 <div class="card mb-3">
-  <div class="card-body py-3 px-4">
-    <h6 class="card-title mb-3"><i class="bi bi-graph-down-arrow me-1"></i>Diferencias entre fases</h6>
-    <div class="row g-3">
-      {% if d_etiq is not none %}
-      <div class="col-md-6">
-        <div class="d-flex justify-content-between align-items-center p-2 rounded
-          {% if clase_etiq == 'ok' %}bg-success bg-opacity-10{% elif clase_etiq == 'warn' %}bg-warning bg-opacity-10{% else %}bg-danger bg-opacity-10{% endif %}">
-          <span>Envasado → Etiquetado</span>
-          <strong class="{% if clase_etiq == 'ok' %}text-success{% elif clase_etiq == 'warn' %}text-warning{% else %}text-danger{% endif %}">
-            {{ '%+d'|format(d_etiq) }} uds
-          </strong>
-        </div>
-      </div>
-      {% endif %}
-      {% if d_alm is not none %}
-      <div class="col-md-6">
-        <div class="d-flex justify-content-between align-items-center p-2 rounded
-          {% if clase_alm == 'ok' %}bg-success bg-opacity-10{% elif clase_alm == 'warn' %}bg-warning bg-opacity-10{% else %}bg-danger bg-opacity-10{% endif %}">
-          <span>Etiquetado → Almacenado</span>
-          <strong class="{% if clase_alm == 'ok' %}text-success{% elif clase_alm == 'warn' %}text-warning{% else %}text-danger{% endif %}">
-            {{ '%+d'|format(d_alm) }} uds
-          </strong>
-        </div>
-      </div>
-      {% endif %}
+  <div class="card-body">
+    <h6 class="card-title mb-2"><i class="bi bi-clock-history me-1"></i>Avances registrados</h6>
+    <div class="table-responsive">
+      <table class="table table-sm mb-0">
+        <thead><tr><th>Fecha</th><th class="text-center">Etiquetadas</th><th class="text-center">Guardadas</th><th class="text-center">Dañadas</th><th>Quién</th><th>Nota</th></tr></thead>
+        <tbody>
+          {% for a in avances %}
+          <tr>
+            <td style="white-space:nowrap">{{ a['fecha'] }}</td>
+            <td class="text-center">{{ a['etiquetadas'] or '—' }}</td>
+            <td class="text-center">{{ a['almacenadas'] or '—' }}</td>
+            <td class="text-center">{{ a['merma'] or '—' }}</td>
+            <td class="small">{{ a['usuario'] }}</td>
+            <td class="small text-muted">{{ a['observaciones'] or '' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
     </div>
-    <p class="small text-muted mb-0 mt-2">Una diferencia negativa indica unidades perdidas o mal contadas entre fases; una positiva puede indicar un conteo inicial de menos.</p>
   </div>
 </div>
 {% endif %}
@@ -172,4 +149,20 @@
   </form>
   {% endif %}
 </div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  const etiq = document.getElementById('av_etiq'), alm = document.getElementById('av_alm');
+  if (!etiq) return;
+  const porEtiq = {{ est.por_etiquetar }}, porAlm = {{ est.por_almacenar }};
+  let almTocado = false;
+  alm.addEventListener('input', () => { almTocado = true; });
+  // Sugerir guardar lo que se etiqueta hoy + lo ya etiquetado pendiente (se puede cambiar)
+  etiq.addEventListener('input', () => { if (!almTocado) alm.value = (parseInt(etiq.value || 0) + porAlm) || ''; });
+  document.getElementById('av_todo').addEventListener('click', () => {
+    etiq.value = porEtiq || ''; alm.value = (porEtiq + porAlm) || ''; almTocado = true;
+  });
+})();
+</script>
 {% endblock %}

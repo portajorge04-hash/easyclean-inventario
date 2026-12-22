@@ -23,37 +23,11 @@
             <li>Agrega la variable <code>DATABASE_URL</code> con la URL de tu base de datos PostgreSQL (Neon, Supabase, etc.)</li>
             <li>Railway redesplegará automáticamente y los datos quedarán en la nube de forma permanente</li>
           </ol>
-          <p class="mb-0 small text-muted">
-            Mientras tanto, el sistema tiene una <strong>guardia automática</strong> que restaura los datos del backup
-            del 2026-05-04 cada vez que detecta que fueron borrados. Usa el botón de abajo para restaurar manualmente.
-          </p>
         </div>
       </div>
     </div>
   </div>
   {% endif %}
-
-  {# ── ALERTA: Restauración manual ─────────────────────────────── #}
-  <div class="col-12">
-    <div class="card border-0" style="border-left:4px solid #f59e0b !important; background:#fffbeb">
-      <div class="card-body d-flex align-items-center gap-3 py-3">
-        <i class="bi bi-arrow-counterclockwise text-warning" style="font-size:1.8rem"></i>
-        <div class="flex-grow-1">
-          <div class="fw-semibold" style="color:#92400e">Restaurar datos desde backup</div>
-          <small class="text-muted">
-            Si notas que falta información (compras, operarios, stocks), usa este botón para restaurar
-            el backup del <strong>2026-05-04</strong>. No afecta lotes de producción ni compras más recientes.
-          </small>
-        </div>
-        <form method="POST" action="/admin/restaurar-backup"
-              onsubmit="return confirm('¿Confirmas la restauración desde el backup del 2026-05-04?\n\nEsto recargará las compras y stocks del backup. Los lotes de producción no se tocarán.')">
-          <button type="submit" class="btn btn-warning btn-sm fw-bold text-nowrap">
-            <i class="bi bi-arrow-counterclockwise me-1"></i>Restaurar Backup
-          </button>
-        </form>
-      </div>
-    </div>
-  </div>
 
   <!-- ── Estado de la BD ──────────────────────────────────────── -->
   <div class="col-12">

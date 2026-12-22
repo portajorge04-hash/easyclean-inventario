@@ -256,6 +256,10 @@
       <i class="bi bi-speedometer2"></i><span class="link-text">Dashboard</span>
     </a>
 
+    <a href="/pendientes" class="nav-link-item {% if request.path=='/pendientes' %}active{% endif %}">
+      <i class="bi bi-list-task"></i><span class="link-text">Pendientes</span>
+    </a>
+
     <div class="nav-section">Producción (mezcla)</div>
     <a href="/produccion" class="nav-link-item {% if '/produccion' in request.path and request.path != '/produccion/nueva' %}active{% endif %}">
       <i class="bi bi-list-check"></i><span class="link-text">Lotes de Producción</span>

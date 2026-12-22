@@ -14,35 +14,113 @@
 <div class="card mb-3">
   <div class="card-body py-3 px-4">
     <p class="text-muted fw-bold mb-3" style="font-size:.72rem;letter-spacing:1px;text-transform:uppercase">
-      <i class="bi bi-diagram-3 me-1"></i>Estado de la Mezcla
+      <i class="bi bi-diagram-3 me-1"></i>¿Dónde va este lote?
     </p>
+    {% set pasos = ['Mezclado', 'Control de calidad', 'Envasando', 'Cerrado'] %}
+    {% if lote['cerrado'] %}{% set paso = 3 %}{% elif fase_actual == 'Aprobado' %}{% set paso = 2 %}{% else %}{% set paso = 1 %}{% endif %}
+    <div class="d-flex gap-2 mb-3 flex-wrap">
+      {% for nombre in pasos %}
+      <span class="badge px-3 py-2 {% if loop.index0 < paso %}bg-success{% elif loop.index0 == paso %}bg-primary{% else %}bg-light text-muted border{% endif %}">
+        {{ loop.index }}. {{ nombre }}
+      </span>
+      {% endfor %}
+    </div>
 
-    <div class="d-flex align-items-center gap-3">
-      <div class="rounded-circle d-flex align-items-center justify-content-center"
-           style="width:38px;height:38px;font-size:.95rem;
-           {% if fase_actual == 'Aprobado' %}background:#198754;color:#fff;
-           {% else %}border:2.5px solid #0d6efd;color:#0d6efd;background:#fff;{% endif %}">
-        {% if fase_actual == 'Aprobado' %}<i class="bi bi-check-lg"></i>{% else %}<i class="bi bi-clipboard2-check"></i>{% endif %}
+    {% if fase_actual == 'Rechazado' %}
+      <div class="alert alert-danger py-2 mb-0">
+        <strong>No apta en control de calidad.</strong> {{ lote['motivo_cierre'] }}
+        <div class="small">Cerrado el {{ lote['fecha_cierre'] }} por {{ lote['cerrado_por'] }} · merma {{ lote['litros_merma'] }} L</div>
       </div>
-      <div class="flex-fill">
-        <div style="font-weight:700">{{ 'Aprobado — Control de Calidad' if fase_actual == 'Aprobado' else 'Pendiente de Control de Calidad' }}</div>
-        {% if lote['fecha_control_calidad'] %}<div class="small text-muted">{{ lote['fecha_control_calidad'] }}</div>{% endif %}
+    {% elif lote['cerrado'] %}
+      <div class="d-flex align-items-center gap-3 flex-wrap">
+        <div class="flex-fill">
+          <div class="fw-bold"><i class="bi bi-lock-fill me-1"></i>Lote cerrado — {{ lote['motivo_cierre'] }}</div>
+          <div class="small text-muted">{{ lote['fecha_cierre'] }} por {{ lote['cerrado_por'] }} · sobrante guardado como merma: {{ lote['litros_merma'] }} L</div>
+        </div>
+        {% if session.get('rol') == 'admin' %}
+        <form method="POST" action="/produccion/{{ lote['id'] }}/reabrir" class="m-0"
+              onsubmit="return confirm('¿Reabrir este lote para seguir envasando?');">
+          <button class="btn btn-outline-secondary btn-sm"><i class="bi bi-unlock me-1"></i>Reabrir</button>
+        </form>
+        {% endif %}
       </div>
-      {% if fase_actual != 'Aprobado' and es_operario_o_admin %}
-      <form method="POST" action="/produccion/{{ lote['id'] }}/aprobar-qc">
-        <button type="submit" class="btn btn-primary btn-sm px-3">
-          <i class="bi bi-check-circle me-1"></i>Aprobar Control de Calidad
-        </button>
+    {% elif fase_actual == 'Aprobado' %}
+      <div class="d-flex align-items-center gap-3 flex-wrap">
+        <div class="flex-fill">
+          <div class="fw-bold text-success"><i class="bi bi-check-circle me-1"></i>Apta — siguiente paso: envasar</div>
+          <div class="small text-muted">Aprobada el {{ lote['fecha_control_calidad'] }} · quedan {{ litros_disp }} L por envasar</div>
+        </div>
+        {% if es_operario_o_admin %}
+          {% if litros_disp and litros_disp > 0.001 %}
+          <a href="/envasado/nueva?lote={{ lote['id'] }}" class="btn btn-primary btn-sm"><i class="bi bi-droplet-half me-1"></i>Envasar desde este lote</a>
+          {% endif %}
+          <button class="btn btn-outline-secondary btn-sm" data-bs-toggle="modal" data-bs-target="#modalCerrarLote">
+            <i class="bi bi-lock me-1"></i>Cerrar lote</button>
+        {% endif %}
+      </div>
+    {% else %}
+      <div class="d-flex align-items-center gap-3 flex-wrap">
+        <div class="flex-fill">
+          <div class="fw-bold">Siguiente paso: revisar la calidad de la mezcla</div>
+          <div class="small text-muted">Si es apta podrá envasarse; si no, el lote se cierra y sus litros quedan como merma.</div>
+        </div>
+        {% if es_operario_o_admin %}
+        <form method="POST" action="/produccion/{{ lote['id'] }}/aprobar-qc" class="m-0">
+          <button type="submit" class="btn btn-success btn-sm"><i class="bi bi-check-lg me-1"></i>Apta</button>
+        </form>
+        <button class="btn btn-outline-danger btn-sm" data-bs-toggle="modal" data-bs-target="#modalNoApto">
+          <i class="bi bi-x-lg me-1"></i>No apta</button>
+        {% endif %}
+      </div>
+    {% endif %}
+  </div>
+</div>
+
+{% if es_operario_o_admin and not lote['cerrado'] %}
+<div class="modal fade" id="modalCerrarLote" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <form method="POST" action="/produccion/{{ lote['id'] }}/cerrar">
+        <div class="modal-header"><h6 class="modal-title">Cerrar lote {{ lote['codigo_lote'] }}</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+          <p class="small text-muted">El lote deja de aparecer para envasar. No se borra nada.</p>
+          <label class="form-label small fw-semibold">¿Por qué se cierra?</label>
+          <select name="motivo" class="form-select form-select-sm mb-2">
+            <option>Envasado completo</option>
+            <option>Se envasó antes de usar el sistema</option>
+            <option>Mezcla dañada o vencida</option>
+            <option>Otro</option>
+          </select>
+          <label class="form-label small fw-semibold">Litros que sobraron (merma)</label>
+          <input type="number" step="0.01" min="0" name="litros_merma" class="form-control form-control-sm mb-1" value="{{ litros_disp or 0 }}">
+          <small class="text-muted d-block mb-2">Si el sobrante del sistema no es real, escribe 0.</small>
+          <label class="form-label small fw-semibold">Detalle (opcional)</label>
+          <input type="text" name="detalle" class="form-control form-control-sm">
+        </div>
+        <div class="modal-footer"><button class="btn btn-primary btn-sm w-100">Cerrar lote</button></div>
       </form>
-      {% elif fase_actual == 'Aprobado' %}
-      <a href="/envasado/nueva" class="btn btn-outline-primary btn-sm px-3">
-        <i class="bi bi-droplet-half me-1"></i>Envasar desde este lote
-      </a>
-      {% endif %}
     </div>
   </div>
 </div>
-<!-- ─────────────────────────────────────────────────────────── -->
+<div class="modal fade" id="modalNoApto" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <form method="POST" action="/produccion/{{ lote['id'] }}/rechazar-qc">
+        <div class="modal-header"><h6 class="modal-title">Mezcla no apta: {{ lote['codigo_lote'] }}</h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+          <p class="small text-muted">El lote se cierra y todos sus litros quedan registrados como merma.</p>
+          <label class="form-label small fw-semibold">¿Qué falló? <span class="text-danger">*</span></label>
+          <textarea name="motivo" class="form-control" rows="2" required></textarea>
+        </div>
+        <div class="modal-footer"><button class="btn btn-danger btn-sm w-100">Marcar como no apta</button></div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
 <div class="row g-3">
   <!-- Info General -->
   <div class="col-md-6">

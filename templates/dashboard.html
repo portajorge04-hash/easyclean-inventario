@@ -130,6 +130,26 @@
   </div>
 </div>
 
+<!-- ── Pendientes de producción ─────────────────────────────── -->
+<a href="/pendientes" class="card mb-3 text-decoration-none" style="border-left:4px solid {{ '#f59e0b' if pend.total else '#198754' }} !important">
+  <div class="card-body d-flex align-items-center gap-3 flex-wrap py-3">
+    <i class="bi bi-list-task fs-3 {{ 'text-warning' if pend.total else 'text-success' }}"></i>
+    <div class="flex-grow-1 text-dark">
+      {% if pend.total %}
+        <div class="fw-bold">Tienes {{ pend.total }} pendiente{{ 's' if pend.total != 1 }} de producción</div>
+        <small class="text-muted">
+          {{ pend.qc|length }} por revisar en calidad · {{ pend.envasar|length }} lote{{ 's' if pend.envasar|length != 1 }} por envasar ·
+          {{ pend.sesiones|length }} sesión{{ 'es' if pend.sesiones|length != 1 }} por etiquetar/guardar
+        </small>
+      {% else %}
+        <div class="fw-bold">Producción al día</div>
+        <small class="text-muted">No hay mezclas ni envasados a medio camino.</small>
+      {% endif %}
+    </div>
+    <span class="btn btn-sm btn-primary">Ver pendientes <i class="bi bi-arrow-right"></i></span>
+  </div>
+</a>
+
 <!-- ── Alertas ─────────────────────────────────────────────── -->
 {% if alertas_mp or alertas_emp %}
 <div class="alert alert-warning d-flex align-items-center mb-3" role="alert">

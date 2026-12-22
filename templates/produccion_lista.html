@@ -65,8 +65,12 @@
             <td style="font-size:.8rem">{{ lote_ops[lote['id']]|join(', ') or '—' }}</td>
             <td>
               {% set f = lote['fase_actual'] %}
-              {% if f == 'Aprobado' %}
-                <span class="badge bg-success">Aprobado</span>
+              {% if f == 'Rechazado' %}
+                <span class="badge bg-danger">No apta</span>
+              {% elif lote['cerrado'] %}
+                <span class="badge bg-secondary"><i class="bi bi-lock-fill"></i> Cerrado</span>
+              {% elif f == 'Aprobado' %}
+                <span class="badge bg-success">Apta · envasando</span>
               {% elif f == 'Almacenado' %}
                 <span class="badge bg-success">Completado (histórico)</span>
               {% elif f == 'Etiquetado' %}

@@ -412,6 +412,32 @@ SCHEMA_SQLITE = '''
         FOREIGN KEY (producto_id) REFERENCES productos(id),
         FOREIGN KEY (evento_id) REFERENCES eventos(id)
     );
+    CREATE TABLE IF NOT EXISTS envasado_avances (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        envasado_id INTEGER NOT NULL,
+        fecha TEXT NOT NULL,
+        etiquetadas INTEGER DEFAULT 0,
+        almacenadas INTEGER DEFAULT 0,
+        merma INTEGER DEFAULT 0,
+        usuario TEXT,
+        observaciones TEXT,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (envasado_id) REFERENCES envasado_sesiones(id)
+    );
+    CREATE TABLE IF NOT EXISTS movimientos_empaque (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tipo_empaque_id INTEGER NOT NULL,
+        tipo TEXT NOT NULL,
+        cantidad INTEGER NOT NULL,
+        stock_resultante INTEGER,
+        fecha TEXT NOT NULL,
+        motivo TEXT,
+        referencia TEXT,
+        responsable TEXT,
+        observaciones TEXT,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (tipo_empaque_id) REFERENCES tipos_empaque(id)
+    );
 '''
 
 SCHEMA_PG = '''
@@ -658,6 +684,30 @@ SCHEMA_PG = '''
         responsable TEXT,
         observaciones TEXT,
         evento_id INTEGER,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS envasado_avances (
+        id SERIAL PRIMARY KEY,
+        envasado_id INTEGER NOT NULL,
+        fecha TEXT NOT NULL,
+        etiquetadas INTEGER DEFAULT 0,
+        almacenadas INTEGER DEFAULT 0,
+        merma INTEGER DEFAULT 0,
+        usuario TEXT,
+        observaciones TEXT,
+        creado_en TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS movimientos_empaque (
+        id SERIAL PRIMARY KEY,
+        tipo_empaque_id INTEGER NOT NULL,
+        tipo TEXT NOT NULL,
+        cantidad INTEGER NOT NULL,
+        stock_resultante INTEGER,
+        fecha TEXT NOT NULL,
+        motivo TEXT,
+        referencia TEXT,
+        responsable TEXT,
+        observaciones TEXT,
         creado_en TEXT DEFAULT CURRENT_TIMESTAMP
     );
 '''
@@ -1265,6 +1315,41 @@ def _mig_v009_eventos_ferias(db):
         _asegurar_checklist(nombre, tipo, prod_id, art_id, i)
 
 
+def _mig_v013_movimientos_empaque(db):
+    """
+    Kardex de empaques (la tabla movimientos_empaque la crea el schema). Además
+    vuelve a clasificar los empaques creados después de v007 sin categoría: sin
+    categoría nunca se descontaban al envasar ni al etiquetar.
+    """
+    db.execute("UPDATE tipos_empaque SET categoria='Etiqueta' WHERE categoria IS NULL AND nombre LIKE '%Etiqueta%'")
+    db.execute("UPDATE tipos_empaque SET categoria='Envase' WHERE categoria IS NULL")
+    db.commit()
+
+
+def _mig_v014_flujo_simplificado(db):
+    """
+    Cierre de lotes (los litros sobrantes quedan como merma, el lote deja de
+    ofrecerse para envasar) y avances parciales de etiquetado/almacenado por
+    sesión (tabla envasado_avances, la crea el schema). Solo agrega columnas.
+    """
+    for tabla, col_name, col_def in [
+        ("lotes_produccion",  "cerrado",          "INTEGER DEFAULT 0"),
+        ("lotes_produccion",  "fecha_cierre",     "TEXT"),
+        ("lotes_produccion",  "litros_merma",     "REAL"),
+        ("lotes_produccion",  "motivo_cierre",    "TEXT"),
+        ("lotes_produccion",  "cerrado_por",      "TEXT"),
+        ("envasado_sesiones", "unidades_merma",   "INTEGER DEFAULT 0"),
+    ]:
+        try:
+            db.execute(f"ALTER TABLE {tabla} ADD COLUMN {col_name} {col_def}")
+            db.commit()
+        except Exception:
+            db.rollback()  # La columna ya existe — en PostgreSQL hay que limpiar la transacción abortada
+    db.execute("UPDATE lotes_produccion SET cerrado=0 WHERE cerrado IS NULL")
+    db.execute("UPDATE envasado_sesiones SET unidades_merma=0 WHERE unidades_merma IS NULL")
+    db.commit()
+
+
 MIGRACIONES = [
     ('v001_datos_iniciales',  _mig_v001_datos_iniciales),
     ('v002_articulos_bodega', _mig_v002_articulos_bodega),
@@ -1275,6 +1360,8 @@ MIGRACIONES = [
     ('v007_grupos_y_envasado', _mig_v007_grupos_y_envasado),
     ('v008_ajuste_manual_lote', _mig_v008_ajuste_manual_lote),
     ('v009_eventos_ferias', _mig_v009_eventos_ferias),
+    ('v013_movimientos_empaque', _mig_v013_movimientos_empaque),
+    ('v014_flujo_simplificado', _mig_v014_flujo_simplificado),
 ]
 
 # ─── Guardia de datos (corre en CADA arranque) ────────────────────────────────
@@ -1282,21 +1369,12 @@ MIGRACIONES = [
 def _guardia_de_datos(db):
     """
     Se ejecuta en CADA inicio del servidor.
-    Detecta si los datos del backup fueron borrados y los restaura automáticamente.
-    No duplica: usa facturas como huella digital para saber si los datos ya existen.
+    Ya NO restaura el backup del 2026-05-04: esa restauración pisaba con valores
+    fijos el stock de materias primas, empaques y bodega en cada reinicio (Render
+    reinicia el servicio con frecuencia) si la compra FAC-UNIQ-001 había sido
+    editada o borrada, y así se perdían todas las entradas, salidas y consumos.
     """
     try:
-        # Huella: si FAC-UNIQ-001 no existe, las compras fueron borradas
-        fac_existe = db.execute(
-            "SELECT COUNT(*) as n FROM compras_mp WHERE numero_factura='FAC-UNIQ-001'"
-        ).fetchone()['n']
-
-        if fac_existe == 0:
-            print("[GUARDIA] Compras MP faltantes — restaurando datos del backup...")
-            _mig_v004_restore_backup_20260504(db)
-            db.commit()
-            print("[GUARDIA] Datos restaurados correctamente.")
-
         # Siempre garantizar que los operarios existen (son críticos para el sistema)
         for cedula, nombre, cargo in [
             ('1045771471', 'YOSETH PORTA',  'Jefe de Producción'),
@@ -1331,23 +1409,6 @@ def _guardia_de_datos(db):
 
     except Exception as e:
         print(f"[GUARDIA] Error en guardia de datos: {e}")
-
-
-def restaurar_desde_backup(db):
-    """
-    Restauración manual completa desde el backup del 2026-05-04.
-    Borra compras existentes y vuelve a insertar los datos del backup.
-    Solo para uso desde el panel de administración.
-    """
-    # Borrar compras actuales (para reinsertar limpias desde backup)
-    db.execute("DELETE FROM compras_mp")
-    db.execute("DELETE FROM compras_empaque")
-    db.commit()
-
-    # Ejecutar la migración de restauración
-    _mig_v004_restore_backup_20260504(db)
-    db.commit()
-    print("[RESTAURAR] Restauración manual completada desde backup 2026-05-04.")
 
 
 # ─── Inicialización ───────────────────────────────────────────────────────────

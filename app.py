@@ -1,5 +1,5 @@
 from flask import Flask, render_template, request, redirect, url_for, flash, jsonify, session
-from database import get_db, init_db, USE_PG, restaurar_desde_backup
+from database import get_db, init_db, USE_PG
 from datetime import datetime, date, timedelta
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -414,6 +414,29 @@ def verificar_stock_suficiente(db, deltas):
             faltantes.append(f'{nombre}: disponible {stock_actual}, se necesitan {cantidad}')
     return faltantes
 
+CATEGORIAS_EMPAQUE = {
+    'Envase': 'Se descuenta al envasar (envase, tapa, subtapa…)',
+    'Etiqueta': 'Se descuenta al etiquetar',
+    'Otro': 'No se descuenta automáticamente',
+}
+
+def mover_empaque(db, emp_id, cantidad, tipo, motivo, referencia='', observaciones='', fecha=None):
+    """Único punto que modifica tipos_empaque.stock_actual: aplica el delta
+    (positivo suma, negativo resta) y deja el movimiento en el kardex
+    movimientos_empaque con el stock resultante."""
+    cantidad = int(cantidad)
+    if cantidad == 0:
+        return
+    db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual + ? WHERE id=?", (cantidad, emp_id))
+    row = db.execute("SELECT stock_actual FROM tipos_empaque WHERE id=?", (emp_id,)).fetchone()
+    db.execute("""
+        INSERT INTO movimientos_empaque
+        (tipo_empaque_id, tipo, cantidad, stock_resultante, fecha, motivo, referencia, responsable, observaciones)
+        VALUES (?,?,?,?,?,?,?,?,?)
+    """, (emp_id, tipo, cantidad, row['stock_actual'] if row else None,
+          fecha or date.today().isoformat(), motivo, referencia,
+          session.get('nombre', 'sistema'), observaciones))
+
 # ─── Dashboard ────────────────────────────────────────────────────────────────
 
 @app.route('/')
@@ -462,13 +485,74 @@ def dashboard():
         ORDER BY es.fecha
     """, (hace_7,)).fetchall()
 
+    pend = calcular_pendientes(db)
     db.close()
     return render_template('dashboard.html',
+        pend=pend,
         productos=productos, stats=stats,
         alertas_mp=alertas_mp, alertas_emp=alertas_emp,
         ultimos_lotes=ultimos_lotes,
         datos_grafico=json.dumps([{k: r[k] for k in r.keys()} for r in datos_grafico])
     )
+
+# ─── Pendientes (flujo de producción paso a paso) ──────────────────────────────
+
+def calcular_pendientes(db):
+    """Todo lo que está a mitad de camino entre la mezcla y el producto terminado,
+    agrupado por el siguiente paso que le toca."""
+    lotes_abiertos = db.execute("""
+        SELECT lp.*, p.nombre as producto_nombre
+        FROM lotes_produccion lp JOIN productos p ON p.id=lp.producto_id
+        WHERE COALESCE(lp.cerrado, 0)=0
+        ORDER BY lp.fecha_produccion, lp.id
+    """).fetchall()
+    qc, envasar = [], []
+    for l in lotes_abiertos:
+        fila = {k: l[k] for k in l.keys()}
+        fase = l['fase_actual'] or 'Control Calidad'
+        if fase == 'Control Calidad':
+            qc.append(fila)
+        elif fase == 'Aprobado':
+            fila['litros_disponibles'] = litros_disponibles_lote(l['id'], db)
+            fila['sesiones'] = db.execute(
+                "SELECT COUNT(*) as n FROM envasado_sesiones WHERE lote_id=?", (l['id'],)).fetchone()['n']
+            envasar.append(fila)
+
+    sesiones = []
+    for s in db.execute("""
+        SELECT es.*, p.nombre as producto_nombre, lp.codigo_lote
+        FROM envasado_sesiones es
+        JOIN productos p ON p.id=es.producto_id
+        JOIN lotes_produccion lp ON lp.id=es.lote_id
+        ORDER BY es.fecha, es.id
+    """).fetchall():
+        est = estado_sesion(s)
+        if est['terminada']:
+            continue
+        ultimo = db.execute(
+            "SELECT fecha, usuario FROM envasado_avances WHERE envasado_id=? ORDER BY id DESC LIMIT 1", (s['id'],)
+        ).fetchone()
+        fila = {k: s[k] for k in s.keys()}
+        fila['est'] = est
+        fila['ultimo'] = f'{ultimo["fecha"]} por {ultimo["usuario"]}' if ultimo else f'Envasado el {s["fecha"]}'
+        sesiones.append(fila)
+
+    return {'qc': qc, 'envasar': envasar, 'sesiones': sesiones,
+            'total': len(qc) + len(envasar) + len(sesiones)}
+
+@app.route('/pendientes')
+def pendientes():
+    db = get_db()
+    p = calcular_pendientes(db)
+    tanque = obtener_tanque(db)
+    tanque_producto = None
+    if tanque['producto_id'] and tanque['litros_actuales']:
+        tanque_producto = db.execute("SELECT nombre FROM productos WHERE id=?", (tanque['producto_id'],)).fetchone()
+    stock_terminado = db.execute("SELECT nombre, stock_actual FROM productos ORDER BY nombre").fetchall()
+    db.close()
+    return render_template('pendientes.html', p=p, tanque=tanque, tanque_producto=tanque_producto,
+                           stock_terminado=stock_terminado,
+                           es_operario_o_admin=es_operario_o_admin(), es_admin=es_admin())
 
 # ─── Producción ───────────────────────────────────────────────────────────────
 
@@ -819,8 +903,8 @@ def eliminar_lote(lote_id):
     for ce in db.execute(
         "SELECT tipo_empaque_id, cantidad_usada FROM lote_consumo_empaque WHERE lote_id=?", (lote_id,)
     ).fetchall():
-        db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual + ? WHERE id=?",
-                   (ce['cantidad_usada'], ce['tipo_empaque_id']))
+        mover_empaque(db, ce['tipo_empaque_id'], ce['cantidad_usada'], 'Reverso',
+                      'Lote eliminado', lote['codigo_lote'])
     db.execute("DELETE FROM lote_consumo_empaque WHERE lote_id=?", (lote_id,))
 
     db.execute("DELETE FROM lote_operarios WHERE lote_id=?", (lote_id,))
@@ -862,9 +946,83 @@ def avanzar_fase_lote(lote_id):
     registrar_log(db, 'Aprobar QC', 'Producción',
                   f'Lote {lote["codigo_lote"]} aprobado en Control de Calidad ({session.get("nombre","")})')
     db.commit()
-    flash('Lote aprobado — ya puede envasarse.', 'success')
+    flash(f'Lote {lote["codigo_lote"]} aprobado — siguiente paso: envasarlo.', 'success')
     db.close()
+    return redirect(_destino_seguro(url_for('produccion_detalle', lote_id=lote_id)))
+
+def _destino_seguro(por_defecto):
+    destino = request.form.get('next', '')
+    return destino if destino.startswith('/') and not destino.startswith('//') else por_defecto
+
+def cerrar_lote(db, lote, motivo, litros_merma, fase=None):
+    """Marca el lote como terminado: deja de ofrecerse para envasar y los litros
+    que sobraron quedan guardados como merma. No borra nada del lote."""
+    ahora = datetime.now().strftime('%Y-%m-%d %H:%M')
+    db.execute("""
+        UPDATE lotes_produccion SET cerrado=1, fecha_cierre=?, litros_merma=?, motivo_cierre=?, cerrado_por=?,
+            fase_actual=COALESCE(?, fase_actual)
+        WHERE id=?
+    """, (ahora, round(max(0.0, litros_merma), 4), motivo, session.get('nombre', ''), fase, lote['id']))
+    registrar_log(db, 'Cerrar lote', 'Producción',
+                  f'Lote {lote["codigo_lote"]} cerrado — {motivo} — merma {round(litros_merma, 2)} L ({session.get("nombre","")})')
+
+@app.route('/produccion/<int:lote_id>/cerrar', methods=['POST'])
+@operario_o_admin_required
+def produccion_cerrar(lote_id):
+    db = get_db()
+    lote = db.execute("SELECT * FROM lotes_produccion WHERE id=?", (lote_id,)).fetchone()
+    if not lote or lote['cerrado']:
+        flash('El lote no existe o ya estaba cerrado.', 'info')
+        db.close()
+        return redirect(_destino_seguro(url_for('produccion_lista')))
+    disponibles = litros_disponibles_lote(lote_id, db)
+    try:
+        litros_merma = float(request.form.get('litros_merma', disponibles))
+    except ValueError:
+        litros_merma = disponibles
+    motivo = request.form.get('motivo') or 'Envasado completo'
+    detalle = request.form.get('detalle', '').strip()
+    cerrar_lote(db, lote, f'{motivo}{" — " + detalle if detalle else ""}', litros_merma)
+    db.commit()
+    db.close()
+    flash(f'Lote {lote["codigo_lote"]} cerrado. Sobrante guardado como merma: {round(litros_merma, 2)} L.', 'success')
+    return redirect(_destino_seguro(url_for('produccion_detalle', lote_id=lote_id)))
+
+@app.route('/produccion/<int:lote_id>/reabrir', methods=['POST'])
+@admin_required
+def produccion_reabrir(lote_id):
+    db = get_db()
+    lote = db.execute("SELECT codigo_lote, motivo_cierre FROM lotes_produccion WHERE id=?", (lote_id,)).fetchone()
+    db.execute("UPDATE lotes_produccion SET cerrado=0 WHERE id=?", (lote_id,))
+    registrar_log(db, 'Reabrir lote', 'Producción',
+                  f'Lote {lote["codigo_lote"]} reabierto (cierre anterior: {lote["motivo_cierre"]}) por {session.get("nombre","")}')
+    db.commit()
+    db.close()
+    flash('Lote reabierto. Los datos del cierre anterior quedan en el registro de actividad.', 'info')
     return redirect(url_for('produccion_detalle', lote_id=lote_id))
+
+@app.route('/produccion/<int:lote_id>/rechazar-qc', methods=['POST'])
+@operario_o_admin_required
+def rechazar_qc(lote_id):
+    """La mezcla no pasó control de calidad: el lote se cierra y todos sus litros quedan como merma."""
+    db = get_db()
+    lote = db.execute("SELECT * FROM lotes_produccion WHERE id=?", (lote_id,)).fetchone()
+    motivo = request.form.get('motivo', '').strip()
+    if not lote or (lote['fase_actual'] or 'Control Calidad') != 'Control Calidad':
+        flash('Este lote no está pendiente de control de calidad.', 'info')
+        db.close()
+        return redirect(_destino_seguro(url_for('produccion_lista')))
+    if not motivo:
+        flash('Escribe por qué la mezcla no es apta.', 'warning')
+        db.close()
+        return redirect(_destino_seguro(url_for('produccion_detalle', lote_id=lote_id)))
+    db.execute("UPDATE lotes_produccion SET fecha_control_calidad=? WHERE id=?",
+               (datetime.now().strftime('%Y-%m-%d %H:%M'), lote_id))
+    cerrar_lote(db, lote, f'No apto en control de calidad — {motivo}', lote['litros_producidos'] or 0, fase='Rechazado')
+    db.commit()
+    db.close()
+    flash(f'Lote {lote["codigo_lote"]} marcado como NO APTO y cerrado.', 'warning')
+    return redirect(_destino_seguro(url_for('produccion_detalle', lote_id=lote_id)))
 
 # ─── Envasado (embotellado) ────────────────────────────────────────────────────
 
@@ -951,8 +1109,8 @@ def envasado_nueva():
         lote = db.execute("SELECT * FROM lotes_produccion WHERE id=?", (lote_id,)).fetchone()
         producto = db.execute("SELECT * FROM productos WHERE id=?", (producto_id,)).fetchone()
 
-        if not lote or lote['fase_actual'] != 'Aprobado':
-            flash('El lote no existe o todavía no pasó Control de Calidad.', 'danger')
+        if not lote or lote['fase_actual'] != 'Aprobado' or lote['cerrado']:
+            flash('El lote no existe, está cerrado o todavía no pasó Control de Calidad.', 'danger')
             db.close()
             return redirect(url_for('envasado_nueva'))
 
@@ -1014,10 +1172,15 @@ def envasado_nueva():
                 "INSERT INTO envasado_consumo_empaque (envasado_id, tipo_empaque_id, cantidad_usada) VALUES (?,?,?)",
                 (sesion_id, e['id'], unidades_envasadas)
             )
-            db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual - ? WHERE id=?",
-                       (unidades_envasadas, e['id']))
+            mover_empaque(db, e['id'], -unidades_envasadas, 'Consumo', 'Envasado', codigo, fecha=fecha)
 
         recalcular_tanque(db)
+
+        lote_cerrado = False
+        if request.form.get('cerrar_lote') == 'on':
+            sobrante = litros_disponibles_lote(lote_id, db)
+            cerrar_lote(db, lote, f'Envasado completo con la sesión {codigo}', sobrante)
+            lote_cerrado = True
 
         if faltantes:
             registrar_log(db, 'Stock forzado a negativo', 'Envasado',
@@ -1025,7 +1188,9 @@ def envasado_nueva():
         registrar_log(db, 'Nueva sesión de envasado', 'Envasado',
                       f'{codigo} — {producto["nombre"]} × {unidades_envasadas} uds ({litros_agregados} L)')
         db.commit()
-        flash(f'Sesión {codigo} registrada: {unidades_envasadas} unidades de {producto["nombre"]}.', 'success')
+        flash(f'Sesión {codigo} registrada: {unidades_envasadas} unidades de {producto["nombre"]}.'
+              + (f' Lote {lote["codigo_lote"]} cerrado.' if lote_cerrado else '')
+              + ' Siguiente paso: etiquetar y guardar en producto terminado (puede ser por partes).', 'success')
         db.close()
         return redirect(url_for('envasado_detalle', sesion_id=sesion_id))
 
@@ -1033,7 +1198,7 @@ def envasado_nueva():
     for lote in db.execute("""
         SELECT lp.*, p.nombre as producto_nombre
         FROM lotes_produccion lp JOIN productos p ON p.id=lp.producto_id
-        WHERE lp.fase_actual='Aprobado'
+        WHERE lp.fase_actual='Aprobado' AND COALESCE(lp.cerrado, 0)=0
         ORDER BY lp.id DESC
     """).fetchall():
         disp = litros_disponibles_lote(lote['id'], db)
@@ -1049,7 +1214,11 @@ def envasado_nueva():
     operarios = db.execute("SELECT * FROM operarios WHERE activo=1 ORDER BY nombre").fetchall()
     hoy = date.today().isoformat()
     db.close()
+    lote_sel = request.args.get('lote', type=int)
+    if not lote_sel and len(lotes_disponibles) == 1:
+        lote_sel = lotes_disponibles[0]['id']
     return render_template('envasado_nueva.html', lotes=lotes_disponibles, tanque=tanque,
+                           lote_sel=lote_sel, ahora_hora=datetime.now().strftime('%H:%M'),
                            tanque_producto=tanque_producto, operarios=operarios, hoy=hoy,
                            capacidad=CAPACIDAD_TANQUE_ENVASADO_L, es_admin=es_admin())
 
@@ -1079,32 +1248,51 @@ def envasado_detalle(sesion_id):
         WHERE ce.envasado_id=?
     """, (sesion_id,)).fetchall()
 
-    def _delta(a, b):
-        return None if (a is None or b is None) else (b - a)
-
-    def _clase(delta, base):
-        if delta is None:
-            return None
-        if delta == 0:
-            return 'ok'
-        tolerancia = max(2, round(0.02 * (base or 0)))
-        return 'warn' if abs(delta) <= tolerancia else 'danger'
-
-    d_etiq = _delta(sesion['unidades_envasadas'], sesion['unidades_etiquetadas'])
-    d_alm = _delta(sesion['unidades_etiquetadas'], sesion['unidades_almacenadas'])
+    avances = db.execute(
+        "SELECT * FROM envasado_avances WHERE envasado_id=? ORDER BY id DESC", (sesion_id,)
+    ).fetchall()
 
     db.close()
     return render_template('envasado_detalle.html',
         sesion=sesion, operarios=operarios, empaques=empaques,
-        d_etiq=d_etiq, d_alm=d_alm,
-        clase_etiq=_clase(d_etiq, sesion['unidades_envasadas']),
-        clase_alm=_clase(d_alm, sesion['unidades_etiquetadas']),
+        est=estado_sesion(sesion), avances=avances,
         es_operario_o_admin=es_operario_o_admin(), es_admin=es_admin(),
     )
 
-@app.route('/envasado/<int:sesion_id>/avanzar-fase', methods=['POST'])
+def estado_sesion(s):
+    """Dónde quedó una sesión de envasado, en unidades. Las etiquetadas/almacenadas
+    son acumulados de todos los avances parciales registrados."""
+    envasadas = s['unidades_envasadas'] or 0
+    etiquetadas = s['unidades_etiquetadas'] or 0
+    almacenadas = s['unidades_almacenadas'] or 0
+    merma = s['unidades_merma'] or 0
+    por_etiquetar = max(0, envasadas - etiquetadas - merma)
+    por_almacenar = max(0, etiquetadas - almacenadas)
+    if por_etiquetar == 0 and por_almacenar == 0:
+        fase = 'Almacenado'
+    elif etiquetadas or almacenadas or merma:
+        fase = 'Etiquetado'
+    else:
+        fase = 'Envasado'
+    return {
+        'envasadas': envasadas, 'etiquetadas': etiquetadas, 'almacenadas': almacenadas,
+        'merma': merma, 'por_etiquetar': por_etiquetar, 'por_almacenar': por_almacenar,
+        'fase': fase, 'terminada': fase == 'Almacenado',
+        'pct': round(100 * (almacenadas + merma) / envasadas) if envasadas else 100,
+    }
+
+def _entero(valor):
+    valor = (valor or '').strip()
+    return int(valor) if valor.isdigit() else 0
+
+@app.route('/envasado/<int:sesion_id>/avance', methods=['POST'])
 @operario_o_admin_required
-def avanzar_fase_envasado(sesion_id):
+def envasado_avance(sesion_id):
+    """Registra lo que se etiquetó / guardó / dañó HOY de una sesión. Se puede
+    llamar las veces que haga falta hasta completar todas las unidades envasadas."""
+    destino = request.form.get('next') or url_for('envasado_detalle', sesion_id=sesion_id)
+    if not destino.startswith('/'):
+        destino = url_for('envasado_detalle', sesion_id=sesion_id)
     db = get_db()
     sesion = db.execute("SELECT * FROM envasado_sesiones WHERE id=?", (sesion_id,)).fetchone()
     if not sesion:
@@ -1112,65 +1300,95 @@ def avanzar_fase_envasado(sesion_id):
         db.close()
         return redirect(url_for('envasado_lista'))
 
-    cantidad_raw = request.form.get('cantidad', '').strip()
-    if not cantidad_raw.isdigit():
-        flash('Debes indicar la cantidad real contada para avanzar de fase.', 'warning')
-        db.close()
-        return redirect(url_for('envasado_detalle', sesion_id=sesion_id))
-    cantidad = int(cantidad_raw)
-    ahora = datetime.now().strftime('%Y-%m-%d %H:%M')
-    fase = sesion['fase_actual']
+    est = estado_sesion(sesion)
+    etiquetadas = _entero(request.form.get('etiquetadas'))
+    almacenadas = _entero(request.form.get('almacenadas'))
+    merma = _entero(request.form.get('merma'))
+    observaciones = request.form.get('observaciones', '').strip()
 
-    if fase == 'Envasado':
-        etiqueta = db.execute(
-            "SELECT id, nombre FROM tipos_empaque WHERE producto_id=? AND categoria='Etiqueta' LIMIT 1",
+    if etiquetadas + almacenadas + merma == 0:
+        flash('Escribe cuántas unidades etiquetaste, guardaste en producto terminado o se dañaron.', 'warning')
+        db.close()
+        return redirect(destino)
+    if etiquetadas + merma > est['por_etiquetar']:
+        flash(f'Solo quedan {est["por_etiquetar"]} unidades por etiquetar en {sesion["codigo_sesion"]} '
+              f'(escribiste {etiquetadas} etiquetadas + {merma} dañadas).', 'danger')
+        db.close()
+        return redirect(destino)
+    if almacenadas > est['por_almacenar'] + etiquetadas:
+        flash(f'Solo puedes guardar unidades ya etiquetadas: hay {est["por_almacenar"] + etiquetadas} disponibles.', 'danger')
+        db.close()
+        return redirect(destino)
+
+    if etiquetadas:
+        # Todas las etiquetas del producto (frontal, trasera…), no solo la primera
+        etiquetas = db.execute(
+            "SELECT id, nombre FROM tipos_empaque WHERE producto_id=? AND categoria='Etiqueta'",
             (sesion['producto_id'],)
-        ).fetchone()
+        ).fetchall()
         forzar_negativo = es_admin() and request.form.get('forzar_stock_negativo') == 'on'
-        if etiqueta:
-            faltantes = verificar_stock_suficiente(
-                db, [('tipos_empaque', 'stock_actual', etiqueta['id'], cantidad, etiqueta['nombre'])])
-            if faltantes and not forzar_negativo:
-                flash('No hay etiquetas suficientes: ' + '; '.join(faltantes) +
-                      '. Un administrador puede forzar la operación.', 'danger')
-                db.close()
-                return redirect(url_for('envasado_detalle', sesion_id=sesion_id))
+        faltantes = verificar_stock_suficiente(
+            db, [('tipos_empaque', 'stock_actual', e['id'], etiquetadas, e['nombre']) for e in etiquetas])
+        if faltantes and not forzar_negativo:
+            flash('No hay etiquetas suficientes: ' + '; '.join(faltantes) +
+                  '. Un administrador puede forzar la operación desde el detalle de la sesión.', 'danger')
+            db.close()
+            return redirect(destino)
+        for etiqueta in etiquetas:
             db.execute(
                 "INSERT INTO envasado_consumo_empaque (envasado_id, tipo_empaque_id, cantidad_usada) VALUES (?,?,?)",
-                (sesion_id, etiqueta['id'], cantidad))
-            db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual - ? WHERE id=?", (cantidad, etiqueta['id']))
+                (sesion_id, etiqueta['id'], etiquetadas))
+            mover_empaque(db, etiqueta['id'], -etiquetadas, 'Consumo', 'Etiquetado', sesion['codigo_sesion'])
+        if faltantes:
+            registrar_log(db, 'Stock forzado a negativo', 'Envasado',
+                          f'{sesion["codigo_sesion"]} — {"; ".join(faltantes)} (forzado por {session.get("nombre","")})')
+
+    hoy = date.today().isoformat()
+    if almacenadas:
+        # Lo guardado entra al inventario de producto terminado
         db.execute("""
-            UPDATE envasado_sesiones SET unidades_etiquetadas=?, fase_actual='Etiquetado', fecha_etiquetado=? WHERE id=?
-        """, (cantidad, ahora, sesion_id))
-        registrar_log(db, 'Avanzar a Etiquetado', 'Envasado',
-                      f'{sesion["codigo_sesion"]} — {cantidad} uds etiquetadas ({session.get("nombre","")})')
-        flash(f'Fase completada: {cantidad} unidades etiquetadas.', 'success')
-    elif fase == 'Etiquetado':
-        db.execute("""
-            UPDATE envasado_sesiones SET unidades_almacenadas=?, fase_actual='Almacenado', fecha_almacenamiento=? WHERE id=?
-        """, (cantidad, ahora, sesion_id))
+            INSERT INTO movimientos_producto (producto_id, tipo, cantidad, fecha, motivo, referencia, responsable)
+            VALUES (?,?,?,?,?,?,?)
+        """, (sesion['producto_id'], 'Entrada', almacenadas, hoy, 'Producción',
+              sesion['codigo_sesion'], session.get('nombre', '')))
+        db.execute("UPDATE productos SET stock_actual = stock_actual + ? WHERE id=?",
+                   (almacenadas, sesion['producto_id']))
 
-        # Cierra el ciclo producción -> stock vendible: lo almacenado entra al inventario de producto terminado
-        if cantidad > 0:
-            db.execute("""
-                INSERT INTO movimientos_producto (producto_id, tipo, cantidad, fecha, motivo, referencia, responsable)
-                VALUES (?,?,?,?,?,?,?)
-            """, (sesion['producto_id'], 'Entrada', cantidad, sesion['fecha'], 'Producción',
-                  sesion['codigo_sesion'], session.get('nombre', '')))
-            db.execute("UPDATE productos SET stock_actual = stock_actual + ? WHERE id=?",
-                       (cantidad, sesion['producto_id']))
+    db.execute("""
+        INSERT INTO envasado_avances (envasado_id, fecha, etiquetadas, almacenadas, merma, usuario, observaciones)
+        VALUES (?,?,?,?,?,?,?)
+    """, (sesion_id, hoy, etiquetadas, almacenadas, merma, session.get('nombre', ''), observaciones))
 
-        registrar_log(db, 'Avanzar a Almacenado', 'Envasado',
-                      f'{sesion["codigo_sesion"]} — {cantidad} uds almacenadas ({session.get("nombre","")})')
-        flash(f'Fase completada: {cantidad} unidades almacenadas y acreditadas al stock de producto terminado.', 'success')
-    else:
-        flash('Esta sesión ya completó todas las fases.', 'info')
-        db.close()
-        return redirect(url_for('envasado_detalle', sesion_id=sesion_id))
+    nuevo = {k: sesion[k] for k in sesion.keys()}
+    nuevo['unidades_etiquetadas'] = (sesion['unidades_etiquetadas'] or 0) + etiquetadas
+    nuevo['unidades_almacenadas'] = (sesion['unidades_almacenadas'] or 0) + almacenadas
+    nuevo['unidades_merma'] = (sesion['unidades_merma'] or 0) + merma
+    nuevo_est = estado_sesion(nuevo)
+    ahora = datetime.now().strftime('%Y-%m-%d %H:%M')
+    db.execute("""
+        UPDATE envasado_sesiones SET
+            unidades_etiquetadas=?, unidades_almacenadas=?, unidades_merma=?, fase_actual=?,
+            fecha_etiquetado=COALESCE(fecha_etiquetado, ?), fecha_almacenamiento=?
+        WHERE id=?
+    """, (nuevo['unidades_etiquetadas'], nuevo['unidades_almacenadas'], nuevo['unidades_merma'],
+          nuevo_est['fase'], ahora if (etiquetadas or merma) else None,
+          ahora if nuevo_est['terminada'] else sesion['fecha_almacenamiento'],
+          sesion_id))
 
+    partes = []
+    if etiquetadas: partes.append(f'{etiquetadas} etiquetadas')
+    if almacenadas: partes.append(f'{almacenadas} a producto terminado')
+    if merma: partes.append(f'{merma} dañadas')
+    registrar_log(db, 'Avance de envasado', 'Envasado',
+                  f'{sesion["codigo_sesion"]} — {", ".join(partes)} ({session.get("nombre","")})')
     db.commit()
     db.close()
-    return redirect(url_for('envasado_detalle', sesion_id=sesion_id))
+    if nuevo_est['terminada']:
+        flash(f'{sesion["codigo_sesion"]} terminada: {", ".join(partes)}. Todas las unidades quedaron registradas.', 'success')
+    else:
+        flash(f'Avance guardado en {sesion["codigo_sesion"]}: {", ".join(partes)}. '
+              f'Faltan {nuevo_est["por_etiquetar"]} por etiquetar y {nuevo_est["por_almacenar"]} por guardar.', 'success')
+    return redirect(destino)
 
 @app.route('/envasado/<int:sesion_id>/editar', methods=['GET', 'POST'])
 @admin_required
@@ -1192,11 +1410,34 @@ def envasado_editar(sesion_id):
         nueva_hora = request.form.get('hora_inicio', sesion['hora_inicio'])
         nuevas_obs = request.form.get('observaciones', sesion['observaciones'])
 
+        ya_procesadas = (sesion['unidades_etiquetadas'] or 0) + (sesion['unidades_merma'] or 0)
+        if nuevas_unidades < ya_procesadas:
+            flash(f'No puedes dejar {nuevas_unidades} unidades envasadas: ya se registraron {ya_procesadas} '
+                  f'entre etiquetadas y dañadas.', 'danger')
+            db.close()
+            return redirect(url_for('envasado_editar', sesion_id=sesion_id))
+
+        cambio = {k: sesion[k] for k in sesion.keys()}
+        cambio['unidades_envasadas'] = nuevas_unidades
         db.execute("""
             UPDATE envasado_sesiones
-            SET litros_agregados=?, unidades_envasadas=?, fecha=?, hora_inicio=?, observaciones=?
+            SET litros_agregados=?, unidades_envasadas=?, fecha=?, hora_inicio=?, observaciones=?, fase_actual=?
             WHERE id=?
-        """, (nuevos_litros, nuevas_unidades, nueva_fecha, nueva_hora, nuevas_obs, sesion_id))
+        """, (nuevos_litros, nuevas_unidades, nueva_fecha, nueva_hora, nuevas_obs,
+              estado_sesion(cambio)['fase'], sesion_id))
+
+        # Si cambiaron las unidades envasadas, ajustar también los envases/tapas consumidos
+        if nuevas_unidades != sesion['unidades_envasadas']:
+            for ce in db.execute("""
+                SELECT ce.id, ce.tipo_empaque_id, ce.cantidad_usada
+                FROM envasado_consumo_empaque ce JOIN tipos_empaque te ON te.id=ce.tipo_empaque_id
+                WHERE ce.envasado_id=? AND te.categoria='Envase'
+            """, (sesion_id,)).fetchall():
+                diferencia = nuevas_unidades - ce['cantidad_usada']
+                db.execute("UPDATE envasado_consumo_empaque SET cantidad_usada=? WHERE id=?",
+                           (nuevas_unidades, ce['id']))
+                mover_empaque(db, ce['tipo_empaque_id'], -diferencia, 'Ajuste',
+                              'Edición de sesión de envasado', sesion['codigo_sesion'])
 
         recalcular_tanque(db)
         registrar_log(db, 'Editar sesión de envasado', 'Envasado',
@@ -1222,17 +1463,32 @@ def envasado_eliminar(sesion_id):
     for ce in db.execute(
         "SELECT tipo_empaque_id, cantidad_usada FROM envasado_consumo_empaque WHERE envasado_id=?", (sesion_id,)
     ).fetchall():
-        db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual + ? WHERE id=?",
-                   (ce['cantidad_usada'], ce['tipo_empaque_id']))
+        mover_empaque(db, ce['tipo_empaque_id'], ce['cantidad_usada'], 'Reverso',
+                      'Sesión de envasado eliminada', sesion['codigo_sesion'])
     db.execute("DELETE FROM envasado_consumo_empaque WHERE envasado_id=?", (sesion_id,))
     db.execute("DELETE FROM envasado_operarios WHERE envasado_id=?", (sesion_id,))
+    # Antes de quitar la sesión, copiar cada avance al registro de actividad para no perder el dato
+    for a in db.execute("SELECT * FROM envasado_avances WHERE envasado_id=? ORDER BY id", (sesion_id,)).fetchall():
+        registrar_log(db, 'Avance de sesión eliminada', 'Envasado',
+                      f'{sesion["codigo_sesion"]} — {a["fecha"]}: {a["etiquetadas"]} etiquetadas, '
+                      f'{a["almacenadas"]} guardadas, {a["merma"]} dañadas — {a["usuario"]}'
+                      f'{" — " + a["observaciones"] if a["observaciones"] else ""}')
+    db.execute("DELETE FROM envasado_avances WHERE envasado_id=?", (sesion_id,))
 
-    # Si la sesión ya había llegado a Almacenado, revertir lo acreditado al stock de producto terminado
-    if sesion['fase_actual'] == 'Almacenado' and sesion['unidades_almacenadas']:
+    # Revertir exactamente lo que esta sesión acreditó al producto terminado (incluye avances
+    # parciales). Se deja un movimiento de reverso en vez de borrar el historial.
+    acreditado = db.execute(
+        "SELECT COALESCE(SUM(cantidad),0) as t FROM movimientos_producto WHERE motivo='Producción' AND tipo='Entrada' AND referencia=?",
+        (sesion['codigo_sesion'],)
+    ).fetchone()['t']
+    if acreditado:
         db.execute("UPDATE productos SET stock_actual = stock_actual - ? WHERE id=?",
-                   (sesion['unidades_almacenadas'], sesion['producto_id']))
-        db.execute("DELETE FROM movimientos_producto WHERE motivo='Producción' AND referencia=?",
-                   (sesion['codigo_sesion'],))
+                   (acreditado, sesion['producto_id']))
+        db.execute("""
+            INSERT INTO movimientos_producto (producto_id, tipo, cantidad, fecha, motivo, referencia, responsable)
+            VALUES (?,?,?,?,?,?,?)
+        """, (sesion['producto_id'], 'Salida', acreditado, date.today().isoformat(),
+              'Reverso sesión eliminada', sesion['codigo_sesion'], session.get('nombre', '')))
 
     lote_id = sesion['lote_id']
     db.execute("DELETE FROM envasado_sesiones WHERE id=?", (sesion_id,))
@@ -1313,8 +1569,47 @@ def inventario_empaques():
         ORDER BY p.nombre, te.nombre
     """).fetchall()
     productos = db.execute("SELECT * FROM productos").fetchall()
+    movimientos = db.execute("""
+        SELECT m.*, te.nombre as empaque_nombre
+        FROM movimientos_empaque m JOIN tipos_empaque te ON te.id = m.tipo_empaque_id
+        ORDER BY m.id DESC LIMIT 50
+    """).fetchall()
+    hoy = date.today().isoformat()
     db.close()
-    return render_template('inventario_empaques.html', empaques=empaques, productos=productos)
+    return render_template('inventario_empaques.html', empaques=empaques, productos=productos,
+                           movimientos=movimientos, categorias=CATEGORIAS_EMPAQUE, hoy=hoy)
+
+@app.route('/inventario/empaques/movimiento', methods=['POST'])
+@admin_required
+def movimiento_empaque():
+    """Entrada (llega mercancía) o salida (sale mercancía, merma, daño…) de empaques."""
+    db = get_db()
+    emp_id = int(request.form['emp_id'])
+    tipo = request.form.get('tipo')
+    cantidad = int(request.form['cantidad'])
+    emp = db.execute("SELECT nombre, stock_actual FROM tipos_empaque WHERE id=?", (emp_id,)).fetchone()
+    if not emp or tipo not in ('Entrada', 'Salida') or cantidad <= 0:
+        flash('Movimiento inválido: revisa el empaque, el tipo y que la cantidad sea mayor que 0.', 'danger')
+        db.close()
+        return redirect(url_for('inventario_empaques'))
+    forzar_negativo = request.form.get('forzar_stock_negativo') == 'on'
+    if tipo == 'Salida' and cantidad > emp['stock_actual'] and not forzar_negativo:
+        flash(f'Stock insuficiente. Solo hay {emp["stock_actual"]} uds de {emp["nombre"]}. '
+              f'Si el stock del sistema está desactualizado, marca "Permitir stock negativo" o haz un ajuste.', 'danger')
+        db.close()
+        return redirect(url_for('inventario_empaques'))
+    delta = cantidad if tipo == 'Entrada' else -cantidad
+    mover_empaque(db, emp_id, delta, tipo,
+                  request.form.get('motivo') or tipo,
+                  request.form.get('referencia', ''),
+                  request.form.get('observaciones', ''),
+                  fecha=request.form.get('fecha') or None)
+    signo = '+' if delta > 0 else ''
+    registrar_log(db, f'{tipo} empaque', 'Empaques', f'{signo}{delta} {emp["nombre"]}')
+    db.commit()
+    flash(f'{tipo} registrada: {signo}{delta} {emp["nombre"]}.', 'success')
+    db.close()
+    return redirect(url_for('inventario_empaques'))
 
 @app.route('/inventario/empaques/ajuste', methods=['POST'])
 @admin_required
@@ -1322,9 +1617,11 @@ def ajuste_empaque():
     db = get_db()
     emp_id = request.form['emp_id']
     nuevo_stock = int(request.form['nuevo_stock'])
-    emp = db.execute("SELECT nombre FROM tipos_empaque WHERE id=?", (emp_id,)).fetchone()
-    db.execute("UPDATE tipos_empaque SET stock_actual=? WHERE id=?", (nuevo_stock, emp_id))
-    registrar_log(db, 'Ajuste stock', 'Empaques', f'{emp["nombre"]} → {nuevo_stock}')
+    emp = db.execute("SELECT nombre, stock_actual FROM tipos_empaque WHERE id=?", (emp_id,)).fetchone()
+    # El ajuste (conteo físico) queda en el kardex como la diferencia contra el stock del sistema
+    mover_empaque(db, emp_id, nuevo_stock - emp['stock_actual'], 'Ajuste',
+                  'Conteo físico', observaciones=request.form.get('observaciones', ''))
+    registrar_log(db, 'Ajuste stock', 'Empaques', f'{emp["nombre"]}: {emp["stock_actual"]} → {nuevo_stock}')
     db.commit()
     flash('Stock de empaque actualizado.', 'success')
     db.close()
@@ -1337,11 +1634,34 @@ def nuevo_empaque():
     nombre = request.form['nombre']
     producto_id = request.form.get('producto_id') or None
     stock_minimo = int(request.form.get('stock_minimo', 100))
-    db.execute("INSERT INTO tipos_empaque (nombre, producto_id, stock_minimo) VALUES (?,?,?)",
-               (nombre, producto_id, stock_minimo))
-    registrar_log(db, 'Nuevo empaque', 'Empaques', nombre)
+    categoria = request.form.get('categoria')
+    if categoria not in CATEGORIAS_EMPAQUE:
+        categoria = 'Etiqueta' if 'etiqueta' in nombre.lower() else 'Envase'
+    db.execute("INSERT INTO tipos_empaque (nombre, producto_id, stock_minimo, categoria) VALUES (?,?,?,?)",
+               (nombre, producto_id, stock_minimo, categoria))
+    registrar_log(db, 'Nuevo empaque', 'Empaques', f'{nombre} ({categoria})')
     db.commit()
     flash('Empaque agregado.', 'success')
+    db.close()
+    return redirect(url_for('inventario_empaques'))
+
+@app.route('/inventario/empaques/<int:emp_id>/editar', methods=['POST'])
+@admin_required
+def editar_empaque(emp_id):
+    """Cambia nombre, producto, categoría (cuándo se descuenta) y mínimo. El stock solo cambia por movimientos."""
+    db = get_db()
+    categoria = request.form.get('categoria')
+    if categoria not in CATEGORIAS_EMPAQUE:
+        flash('Categoría inválida.', 'danger')
+        db.close()
+        return redirect(url_for('inventario_empaques'))
+    nombre = request.form['nombre'].strip()
+    producto_id = request.form.get('producto_id') or None
+    db.execute("UPDATE tipos_empaque SET nombre=?, producto_id=?, categoria=?, stock_minimo=? WHERE id=?",
+               (nombre, producto_id, categoria, int(request.form.get('stock_minimo', 100)), emp_id))
+    registrar_log(db, 'Editar empaque', 'Empaques', f'{nombre} — {categoria}, producto #{producto_id or "General"}')
+    db.commit()
+    flash('Empaque actualizado.', 'success')
     db.close()
     return redirect(url_for('inventario_empaques'))
 
@@ -1496,8 +1816,7 @@ def compras_empaques():
             VALUES (?,?,?,?,?,?,?,?)
         """, (emp_id, fecha, cantidad, proveedor, precio_u, precio_t, factura, obs))
 
-        db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual + ? WHERE id=?",
-                   (cantidad, emp_id))
+        mover_empaque(db, emp_id, cantidad, 'Entrada', 'Compra', factura or proveedor, obs, fecha=fecha)
         emp_nombre = db.execute("SELECT nombre FROM tipos_empaque WHERE id=?", (emp_id,)).fetchone()['nombre']
         registrar_log(db, 'Nueva compra', 'Compras Empaques', f'{emp_nombre} — {cantidad} uds — {fecha}')
         db.commit()
@@ -1990,8 +2309,8 @@ def eliminar_compra_empaque(cid):
     db = get_db()
     c = db.execute("SELECT * FROM compras_empaque WHERE id=?", (cid,)).fetchone()
     if c:
-        db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual - ? WHERE id=?",
-                   (c['cantidad'], c['tipo_empaque_id']))
+        mover_empaque(db, c['tipo_empaque_id'], -c['cantidad'], 'Anulación', 'Compra eliminada',
+                      c['numero_factura'] or c['proveedor'] or '')
         emp_n = db.execute("SELECT nombre FROM tipos_empaque WHERE id=?", (c['tipo_empaque_id'],)).fetchone()['nombre']
         db.execute("DELETE FROM compras_empaque WHERE id=?", (cid,))
         registrar_log(db, 'Eliminar compra', 'Compras Empaques', f'{emp_n} — {c["cantidad"]} uds — {c["fecha"]}')
@@ -2021,9 +2340,8 @@ def editar_compra_empaque(cid):
             request.form.get('observaciones', ''),
             cid
         ))
-        if diferencia != 0:
-            db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual + ? WHERE id=?",
-                       (diferencia, c['tipo_empaque_id']))
+        mover_empaque(db, c['tipo_empaque_id'], diferencia, 'Ajuste', 'Compra editada',
+                      request.form.get('numero_factura', '') or c['numero_factura'] or '')
         emp_n = db.execute("SELECT nombre FROM tipos_empaque WHERE id=?", (c['tipo_empaque_id'],)).fetchone()['nombre']
         registrar_log(db, 'Editar compra', 'Compras Empaques', f'{emp_n} — cantidad: {c["cantidad"]}→{nueva_cant}')
         db.commit()
@@ -2290,17 +2608,10 @@ def admin_actividad():
 @app.route('/admin/restaurar-backup', methods=['POST'])
 @admin_required
 def admin_restaurar_backup():
-    db = get_db()
-    try:
-        restaurar_desde_backup(db)
-        registrar_log(db, 'Restaurar backup', 'Admin',
-                      f'Restauración manual del backup 2026-05-04 por {session.get("nombre","")}')
-        db.commit()
-        flash('✅ Datos restaurados correctamente desde el backup del 2026-05-04.', 'success')
-    except Exception as e:
-        flash(f'❌ Error al restaurar: {e}', 'danger')
-    finally:
-        db.close()
+    # Desactivado: borraba todas las compras de MP/empaques y devolvía el stock a los
+    # valores fijos del 2026-05-04, perdiendo todos los movimientos posteriores.
+    flash('La restauración del backup del 2026-05-04 está desactivada porque borraba compras y stock actuales. '
+          'Corrige diferencias con un ajuste por conteo físico en cada inventario.', 'warning')
     return redirect(url_for('admin_estado'))
 
 @app.route('/admin/estado')

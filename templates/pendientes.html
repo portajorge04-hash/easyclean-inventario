@@ -1,0 +1,257 @@
+{% extends 'base.html' %}
+{% block title %}Pendientes{% endblock %}
+{% block page_title %}Pendientes de Producción{% endblock %}
+
+{% block head %}
+<style>
+  .flujo { display:flex; gap:.4rem; overflow-x:auto; padding-bottom:.25rem; }
+  .flujo-paso { flex:1 0 120px; text-align:center; padding:.6rem .4rem; border-radius:10px; background:#f1f5f9;
+                color:#475569; text-decoration:none; position:relative; }
+  .flujo-paso .n { font-size:1.35rem; font-weight:800; line-height:1.1; }
+  .flujo-paso .t { font-size:.72rem; font-weight:600; }
+  .flujo-paso.activo { background:#fef3c7; color:#92400e; }
+  .flujo-paso.ok { background:#dcfce7; color:#166534; }
+  .paso-titulo { display:flex; align-items:center; gap:.6rem; margin-bottom:.25rem; }
+  .paso-num { width:30px; height:30px; border-radius:50%; background:var(--ec-blue); color:#fff; display:flex;
+              align-items:center; justify-content:center; font-weight:700; flex-shrink:0; }
+  .item-pend { border:1px solid #e2e8f0; border-radius:10px; padding:.75rem 1rem; margin-bottom:.6rem; background:#fff; }
+  .progress { height:8px; }
+</style>
+{% endblock %}
+
+{% block content %}
+{% set nxt = '/pendientes' %}
+
+<!-- Mapa del proceso -->
+<div class="card mb-3">
+  <div class="card-body py-3">
+    <div class="flujo">
+      <a href="/productos" class="flujo-paso ok"><div class="n"><i class="bi bi-journal-text"></i></div><div class="t">1. Producto y fórmula</div></a>
+      <a href="/produccion/nueva" class="flujo-paso ok"><div class="n"><i class="bi bi-plus-lg"></i></div><div class="t">2. Mezclar lote</div></a>
+      <a href="#paso-qc" class="flujo-paso {{ 'activo' if p.qc else 'ok' }}"><div class="n">{{ p.qc|length }}</div><div class="t">3. Control de calidad</div></a>
+      <a href="#paso-envasar" class="flujo-paso {{ 'activo' if p.envasar else 'ok' }}"><div class="n">{{ p.envasar|length }}</div><div class="t">4. Envasar</div></a>
+      <a href="#paso-etiquetar" class="flujo-paso {{ 'activo' if p.sesiones else 'ok' }}"><div class="n">{{ p.sesiones|length }}</div><div class="t">5. Etiquetar y guardar</div></a>
+      <a href="/inventario/productos" class="flujo-paso ok"><div class="n"><i class="bi bi-box-seam"></i></div><div class="t">6. Producto terminado</div></a>
+    </div>
+    <small class="text-muted d-block mt-2">
+      Los números son cosas a medio camino. Atiende de izquierda a derecha: cada paso alimenta al siguiente.
+    </small>
+  </div>
+</div>
+
+{% if not p.total %}
+<div class="alert alert-success"><i class="bi bi-check-circle me-1"></i>Todo al día. Para producir más, empieza en
+  <a href="/produccion/nueva" class="alert-link">Mezclar lote</a>.</div>
+{% endif %}
+
+<!-- Paso 3: Control de calidad -->
+<div class="card mb-3" id="paso-qc">
+  <div class="card-body">
+    <div class="paso-titulo"><div class="paso-num">3</div><h6 class="mb-0">Revisar calidad de la mezcla</h6></div>
+    <p class="small text-muted mb-3">¿La mezcla salió bien? Si es apta, apruébala y podrá envasarse. Si no, márcala como no apta (el lote se cierra y sus litros quedan como merma).</p>
+    {% for l in p.qc %}
+    <div class="item-pend d-flex align-items-center gap-3 flex-wrap">
+      <div class="flex-grow-1">
+        <a href="/produccion/{{ l['id'] }}" class="fw-bold">{{ l['codigo_lote'] }}</a> · {{ l['producto_nombre'] }}
+        <div class="small text-muted">{{ l['litros_producidos'] or '—' }} L mezclados el {{ l['fecha_produccion'] }}</div>
+      </div>
+      {% if es_operario_o_admin %}
+      <form method="POST" action="/produccion/{{ l['id'] }}/aprobar-qc" class="m-0">
+        <input type="hidden" name="next" value="{{ nxt }}">
+        <button class="btn btn-success btn-sm"><i class="bi bi-check-lg me-1"></i>Apta</button>
+      </form>
+      <button class="btn btn-outline-danger btn-sm" onclick='abrirNoApto({{ l["id"] }}, {{ l["codigo_lote"]|tojson }})'>
+        <i class="bi bi-x-lg me-1"></i>No apta</button>
+      {% endif %}
+    </div>
+    {% else %}
+    <div class="small text-muted"><i class="bi bi-check2 me-1"></i>Ninguna mezcla esperando revisión.</div>
+    {% endfor %}
+  </div>
+</div>
+
+<!-- Paso 4: Envasar -->
+<div class="card mb-3" id="paso-envasar">
+  <div class="card-body">
+    <div class="paso-titulo"><div class="paso-num">4</div><h6 class="mb-0">Envasar lotes aprobados</h6></div>
+    <p class="small text-muted mb-2">
+      Tanque de envasado:
+      {% if tanque['litros_actuales'] and tanque['litros_actuales'] > 0 %}
+        <strong>{{ '%.2f'|format(tanque['litros_actuales']) }} L de {{ tanque_producto['nombre'] if tanque_producto else '—' }}</strong>
+      {% else %}<strong>vacío</strong>{% endif %}.
+      Cuando un lote ya no tiene líquido, ciérralo: lo que sobró se guarda como merma y deja de aparecer para envasar.
+    </p>
+    {% for l in p.envasar %}
+    <div class="item-pend d-flex align-items-center gap-3 flex-wrap">
+      <div class="flex-grow-1">
+        <a href="/produccion/{{ l['id'] }}" class="fw-bold">{{ l['codigo_lote'] }}</a> · {{ l['producto_nombre'] }}
+        <div class="small text-muted">
+          Quedan <strong>{{ l['litros_disponibles'] }} L</strong> de {{ l['litros_producidos'] }} L ·
+          {{ l['sesiones'] }} sesión{{ 'es' if l['sesiones'] != 1 }} de envasado
+        </div>
+      </div>
+      {% if es_operario_o_admin %}
+        {% if l['litros_disponibles'] > 0.001 %}
+        <a href="/envasado/nueva?lote={{ l['id'] }}" class="btn btn-primary btn-sm"><i class="bi bi-droplet-half me-1"></i>Envasar</a>
+        {% endif %}
+        <button class="btn btn-outline-secondary btn-sm"
+          onclick='abrirCerrar({{ l["id"] }}, {{ l["codigo_lote"]|tojson }}, {{ l["litros_disponibles"] }})'>
+          <i class="bi bi-lock me-1"></i>Cerrar lote</button>
+      {% endif %}
+    </div>
+    {% else %}
+    <div class="small text-muted"><i class="bi bi-check2 me-1"></i>No hay lotes aprobados esperando envasado.</div>
+    {% endfor %}
+  </div>
+</div>
+
+<!-- Paso 5: Etiquetar y guardar -->
+<div class="card mb-3" id="paso-etiquetar">
+  <div class="card-body">
+    <div class="paso-titulo"><div class="paso-num">5</div><h6 class="mb-0">Etiquetar y guardar en producto terminado</h6></div>
+    <p class="small text-muted mb-3">
+      Se puede hacer por partes: escribe solo lo que hiciste hoy. Lo guardado suma al stock de producto terminado.
+    </p>
+    {% for s in p.sesiones %}
+    {% set e = s['est'] %}
+    <div class="item-pend">
+      <div class="d-flex justify-content-between flex-wrap gap-2 mb-1">
+        <div>
+          <a href="/envasado/{{ s['id'] }}" class="fw-bold">{{ s['codigo_sesion'] }}</a> · {{ s['producto_nombre'] }}
+          <div class="small text-muted">Último movimiento: {{ s['ultimo'] }}</div>
+        </div>
+        <div class="small text-end">
+          <span class="text-muted">Envasadas</span> <strong>{{ e.envasadas }}</strong> ·
+          <span class="text-muted">Etiquetadas</span> <strong>{{ e.etiquetadas }}</strong> ·
+          <span class="text-muted">Guardadas</span> <strong>{{ e.almacenadas }}</strong>
+          {% if e.merma %} · <span class="text-danger">Dañadas {{ e.merma }}</span>{% endif %}
+        </div>
+      </div>
+      <div class="progress mb-2"><div class="progress-bar bg-success" style="width:{{ e.pct }}%"></div></div>
+      <div class="small mb-2">
+        Falta: <strong>{{ e.por_etiquetar }}</strong> por etiquetar y <strong>{{ e.por_almacenar }}</strong> etiquetadas por guardar.
+      </div>
+      {% if es_operario_o_admin %}
+      <form method="POST" action="/envasado/{{ s['id'] }}/avance" class="row g-2 align-items-end form-avance"
+            data-por-etiquetar="{{ e.por_etiquetar }}" data-por-almacenar="{{ e.por_almacenar }}">
+        <input type="hidden" name="next" value="{{ nxt }}#paso-etiquetar">
+        <div class="col-6 col-md-3">
+          <label class="form-label small mb-1">Etiquetadas hoy</label>
+          <input type="number" name="etiquetadas" class="form-control form-control-sm in-etiq" min="0" max="{{ e.por_etiquetar }}" placeholder="0">
+        </div>
+        <div class="col-6 col-md-3">
+          <label class="form-label small mb-1">Guardadas hoy</label>
+          <input type="number" name="almacenadas" class="form-control form-control-sm in-alm" min="0" placeholder="0">
+        </div>
+        <div class="col-6 col-md-2">
+          <label class="form-label small mb-1">Dañadas</label>
+          <input type="number" name="merma" class="form-control form-control-sm" min="0" placeholder="0">
+        </div>
+        <div class="col-6 col-md-4 d-flex gap-1">
+          <button class="btn btn-primary btn-sm flex-grow-1"><i class="bi bi-save me-1"></i>Guardar avance</button>
+          <button type="button" class="btn btn-outline-success btn-sm btn-todo" title="Llenar con todo lo que falta">Todo</button>
+        </div>
+      </form>
+      {% endif %}
+    </div>
+    {% else %}
+    <div class="small text-muted"><i class="bi bi-check2 me-1"></i>Todas las sesiones de envasado están etiquetadas y guardadas.</div>
+    {% endfor %}
+  </div>
+</div>
+
+<!-- Paso 6: Producto terminado -->
+<div class="card mb-3">
+  <div class="card-body">
+    <div class="paso-titulo"><div class="paso-num">6</div><h6 class="mb-0">Producto terminado disponible</h6></div>
+    <div class="d-flex flex-wrap gap-2 mt-2">
+      {% for pr in stock_terminado %}
+      <span class="badge bg-light text-dark border px-3 py-2">{{ pr['nombre'] }}: <strong>{{ pr['stock_actual'] or 0 }}</strong></span>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+
+{% if es_operario_o_admin %}
+<!-- Modal cerrar lote -->
+<div class="modal fade" id="modalCerrar" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <form method="POST" id="cerrar_form">
+        <input type="hidden" name="next" value="{{ nxt }}">
+        <div class="modal-header"><h6 class="modal-title">Cerrar lote <span id="cerrar_codigo"></span></h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+          <p class="small text-muted">El lote deja de aparecer para envasar. No se borra nada: sus sesiones, consumos y datos se conservan.</p>
+          <div class="mb-2">
+            <label class="form-label small fw-semibold">¿Por qué se cierra?</label>
+            <select name="motivo" class="form-select form-select-sm">
+              <option>Envasado completo</option>
+              <option>Se envasó antes de usar el sistema</option>
+              <option>Mezcla dañada o vencida</option>
+              <option>Otro</option>
+            </select>
+          </div>
+          <div class="mb-2">
+            <label class="form-label small fw-semibold">Litros que sobraron (merma)</label>
+            <input type="number" step="0.01" min="0" name="litros_merma" id="cerrar_litros" class="form-control form-control-sm">
+            <small class="text-muted">Si el sobrante del sistema no es real (por ejemplo, ya se envasó antes), escribe 0.</small>
+          </div>
+          <div class="mb-2">
+            <label class="form-label small fw-semibold">Detalle (opcional)</label>
+            <input type="text" name="detalle" class="form-control form-control-sm">
+          </div>
+        </div>
+        <div class="modal-footer"><button class="btn btn-primary btn-sm w-100">Cerrar lote</button></div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<!-- Modal no apta -->
+<div class="modal fade" id="modalNoApto" tabindex="-1">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <form method="POST" id="noapto_form">
+        <input type="hidden" name="next" value="{{ nxt }}">
+        <div class="modal-header"><h6 class="modal-title">Mezcla no apta: <span id="noapto_codigo"></span></h6>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+        <div class="modal-body">
+          <p class="small text-muted">El lote se cierra y todos sus litros quedan registrados como merma.</p>
+          <label class="form-label small fw-semibold">¿Qué falló? <span class="text-danger">*</span></label>
+          <textarea name="motivo" class="form-control" rows="2" required placeholder="Ej: viscosidad baja, color, olor…"></textarea>
+        </div>
+        <div class="modal-footer"><button class="btn btn-danger btn-sm w-100">Marcar como no apta</button></div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+function abrirCerrar(id, codigo, litros) {
+  document.getElementById('cerrar_form').action = '/produccion/' + id + '/cerrar';
+  document.getElementById('cerrar_codigo').textContent = codigo;
+  document.getElementById('cerrar_litros').value = litros;
+  new bootstrap.Modal(document.getElementById('modalCerrar')).show();
+}
+function abrirNoApto(id, codigo) {
+  document.getElementById('noapto_form').action = '/produccion/' + id + '/rechazar-qc';
+  document.getElementById('noapto_codigo').textContent = codigo;
+  new bootstrap.Modal(document.getElementById('modalNoApto')).show();
+}
+// Al escribir etiquetadas, sugerir guardar esas mismas + las que ya estaban etiquetadas (se puede cambiar)
+document.querySelectorAll('.form-avance').forEach(f => {
+  const etiq = f.querySelector('.in-etiq'), alm = f.querySelector('.in-alm');
+  const porAlm = parseInt(f.dataset.porAlmacenar || 0), porEtiq = parseInt(f.dataset.porEtiquetar || 0);
+  let almTocado = false;
+  alm.addEventListener('input', () => { almTocado = true; });
+  etiq.addEventListener('input', () => { if (!almTocado) alm.value = (parseInt(etiq.value || 0) + porAlm) || ''; });
+  f.querySelector('.btn-todo').addEventListener('click', () => {
+    etiq.value = porEtiq || ''; alm.value = (porEtiq + porAlm) || ''; almTocado = true;
+  });
+});
+</script>
+{% endblock %}
