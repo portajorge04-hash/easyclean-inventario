@@ -1469,6 +1469,80 @@ def _mig_v017_desactivar_duplicados_gamuza(db):
     db.commit()
 
 
+TABLAS_CON_EMPAQUE = ('compras_empaque', 'envasado_consumo_empaque', 'lote_consumo_empaque', 'movimientos_empaque')
+
+def _mig_v018_unificar_empaques_gamuza(db):
+    """
+    En producción Gamuza quedó con 'Etiqueta Gamuza ' repetida 3 veces y con los dos
+    empaques vacíos que creó v015 ('Envase 110ml (Gamuza)', 'Etiqueta Gamuza').
+    Cada duplicado se une al empaque principal (el que tiene categoría real y más
+    stock): su historial (compras, consumos, kardex) pasa al principal y su stock se
+    le suma con un movimiento 'Ajuste' en el kardex. Solo entonces se elimina la fila
+    duplicada, que ya no tiene nada. No se pierde ningún registro.
+    """
+    def clave(nombre):
+        return ' '.join((nombre or '').lower().split())
+
+    creados_por_v015 = {'envase 110ml (gamuza)': 'Envase', 'etiqueta gamuza': 'Etiqueta'}
+    hoy = datetime.now().strftime('%Y-%m-%d')
+
+    for p in db.execute("SELECT id, nombre FROM productos").fetchall():
+        n = (p['nombre'] or '').lower()
+        if 'gamuza' not in n and 'velvet' not in n:
+            continue
+        empaques = db.execute(
+            "SELECT id, nombre, categoria, stock_actual FROM tipos_empaque WHERE producto_id=? ORDER BY id",
+            (p['id'],)).fetchall()
+
+        # Agrupar por nombre normalizado; los vacíos de v015 se agrupan con el empaque real de su categoría
+        grupos = {}
+        for e in empaques:
+            k = clave(e['nombre'])
+            if k in creados_por_v015 and (e['categoria'] or 'Otro') == 'Otro':
+                cat = creados_por_v015[k]
+                reales = [x for x in empaques if x['categoria'] == cat and x['id'] != e['id']]
+                if reales:
+                    k = clave(max(reales, key=lambda x: ((x['stock_actual'] or 0), -x['id']))['nombre'])
+            grupos.setdefault(k, []).append(e)
+
+        for miembros in grupos.values():
+            if len(miembros) < 2:
+                continue
+            principal = max(miembros, key=lambda x: ((x['categoria'] or 'Otro') != 'Otro',
+                                                       (x['stock_actual'] or 0), -x['id']))
+            for d in miembros:
+                if d['id'] == principal['id']:
+                    continue
+                # Un conteo físico del duplicado no debe pasar a ser el conteo base del principal
+                db.execute("""
+                    UPDATE movimientos_empaque SET motivo = motivo || ' (empaque unificado)'
+                    WHERE tipo_empaque_id=? AND tipo='Ajuste' AND motivo IN ('Conteo físico', 'Conciliación')
+                """, (d['id'],))
+                historial = sum(db.execute(f"SELECT COUNT(*) as n FROM {t} WHERE tipo_empaque_id=?",
+                                           (d['id'],)).fetchone()['n'] for t in TABLAS_CON_EMPAQUE)
+                for t in TABLAS_CON_EMPAQUE:
+                    db.execute(f"UPDATE {t} SET tipo_empaque_id=? WHERE tipo_empaque_id=?", (principal['id'], d['id']))
+                stock_dup = d['stock_actual'] or 0
+                if stock_dup:
+                    db.execute("UPDATE tipos_empaque SET stock_actual = stock_actual + ? WHERE id=?",
+                               (stock_dup, principal['id']))
+                actual = db.execute("SELECT stock_actual FROM tipos_empaque WHERE id=?",
+                                    (principal['id'],)).fetchone()['stock_actual']
+                if stock_dup or historial:
+                    db.execute("""
+                        INSERT INTO movimientos_empaque
+                        (tipo_empaque_id, tipo, cantidad, stock_resultante, fecha, motivo, referencia, responsable, observaciones)
+                        VALUES (?,?,?,?,?,?,?,?,?)
+                    """, (principal['id'], 'Ajuste', stock_dup, actual, hoy, 'Unificación de duplicado',
+                          f'#{d["id"]}', 'sistema',
+                          f'Se unió "{d["nombre"]}" (#{d["id"]}, categoría {d["categoria"] or "-"}, stock {stock_dup}) '
+                          f'a "{principal["nombre"]}"; su historial quedó en este empaque.'))
+                db.execute("DELETE FROM tipos_empaque WHERE id=?", (d['id'],))
+                print(f'[v018] "{d["nombre"]}" (#{d["id"]}, stock {stock_dup}) unido a '
+                      f'"{principal["nombre"]}" (#{principal["id"]}) -> stock {actual}')
+    db.commit()
+
+
 MIGRACIONES = [
     ('v001_datos_iniciales',  _mig_v001_datos_iniciales),
     ('v002_articulos_bodega', _mig_v002_articulos_bodega),
@@ -1484,6 +1558,7 @@ MIGRACIONES = [
     ('v015_vincular_gamuza', _mig_v015_vincular_gamuza),
     ('v016_conciliacion', _mig_v016_conciliacion),
     ('v017_desactivar_duplicados_gamuza', _mig_v017_desactivar_duplicados_gamuza),
+    ('v018_unificar_empaques_gamuza', _mig_v018_unificar_empaques_gamuza),
 ]
 
 # ─── Guardia de datos (corre en CADA arranque) ────────────────────────────────

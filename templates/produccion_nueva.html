@@ -81,7 +81,7 @@
 
           <!-- Materias Primas (calculadas automáticamente, o editables en modo retroactivo) -->
           <div class="mb-3" id="seccion-mp" style="display:none">
-            <label class="form-label fw-semibold">Materias Primas a Consumir</label>
+            <label class="form-label fw-semibold">Materia prima que se descontará para <span id="litros-tabla" class="text-primary"></span> L</label>
             <div class="table-responsive">
               <table class="table table-sm table-bordered" id="tabla-mp">
                 <thead class="table-light">
@@ -149,6 +149,7 @@ const productoSelect = document.getElementById('producto_id');
 const litrosInput = document.getElementById('litros');
 const retroactivoChk = document.getElementById('retroactivo');
 let ultimoConsumo = [];
+let ultimoFactor = 1;
 
 function renderTablaMp() {
   const bodyMp = document.getElementById('body-mp');
@@ -176,7 +177,8 @@ function renderTablaMp() {
     } else {
       tr.innerHTML = `
         <td>${item.nombre}</td>
-        <td><strong>${item.cantidad}</strong></td>
+        <td><strong>${item.cantidad}</strong>${item.unidad_formula && item.unidad_formula !== item.unidad
+          ? ` <small class="text-muted">(${Math.round(item.cantidad_formula * ultimoFactor * 1000) / 1000} ${item.unidad_formula})</small>` : ''}</td>
         <td>${item.unidad}</td>
         <td>${item.stock_actual}</td>
         <td>${item.disponible}${negativo ? ' <i class="bi bi-exclamation-triangle-fill text-danger"></i>' : ''}</td>
@@ -224,15 +226,27 @@ function pintarAtajos() {
   });
 }
 
+// Cada consulta lleva un número; solo se pinta la última. Si el servidor responde tarde
+// a una consulta vieja (ej. la de 5 L al elegir el producto), ya no pisa la de 1 L.
+let consultaActual = 0;
+
 async function actualizarFormula() {
   const pid = productoSelect.value;
-  const litros = parseFloat(litrosInput.value || 0);
+  const litros = parseFloat(String(litrosInput.value || 0).replace(',', '.'));
   const hint = document.getElementById('hint-proporcion');
-  if (!pid || !(litros > 0)) { hint.style.display = 'none'; return; }
+  const miConsulta = ++consultaActual;
+  if (!pid || !(litros > 0)) {
+    hint.style.display = 'none';
+    document.getElementById('seccion-mp').style.display = 'none';
+    return;
+  }
 
   const res = await fetch(`/produccion/formula-litros/${pid}?litros=${encodeURIComponent(litros)}`);
   const data = await res.json();
+  if (miConsulta !== consultaActual) return;
   ultimoConsumo = data.consumo;
+  ultimoFactor = data.factor;
+  document.getElementById('litros-tabla').textContent = data.litros_producidos;
 
   const pct = Math.round(data.factor * 1000) / 10;
   hint.style.display = 'block';
