@@ -332,6 +332,24 @@ def litros_y_factor(prod, litros_raw, num_lotes_raw=None):
         return None, None
     return round(litros, 4), litros / por_lote
 
+def litros_de_formula(producto_id, db):
+    """Cuánto suma la fórmula en litros (g y ml con densidad 1). Los ingredientes en
+    unidades que no son de peso ni volumen (ej. 'und') no cuentan."""
+    total_ml = 0.0
+    for ing in db.execute("SELECT cantidad, unidad FROM formula_ingredientes WHERE producto_id=?",
+                          (producto_id,)).fetchall():
+        ml = convertir_unidad(ing['cantidad'] or 0, ing['unidad'], 'ml')
+        if ml is not None:
+            total_ml += ml
+    return round(total_ml / 1000, 3)
+
+def formula_descuadrada(prod, litros_formula):
+    """La fórmula pesa bastante más que los litros que dice rendir el lote (ej. fórmula de
+    5 L con 'Litros por lote' = 1): al producir se descontaría de más. Una fórmula que
+    suma menos sí puede ser normal (agua u otros insumos que no se llevan en stock)."""
+    por_lote = float(prod['litros_por_lote'] or 0)
+    return por_lote > 0 and litros_formula > por_lote * 1.3
+
 def calcular_consumo(producto_id, num_lotes, db):
     """num_lotes es el factor sobre la fórmula: puede ser fraccionario (ej. 0,4 = 2 L de un lote de 5 L)."""
     ingredientes = db.execute("""
@@ -798,9 +816,12 @@ def formula_litros_json(producto_id):
         mp = db.execute("SELECT stock_actual FROM materias_primas WHERE id=?", (item['mp_id'],)).fetchone()
         item['stock_actual'] = mp['stock_actual'] if mp else 0
         item['disponible'] = round((mp['stock_actual'] if mp else 0) - item['cantidad'], 4)
+    litros_formula = litros_de_formula(producto_id, db)
     db.close()
     return jsonify({'consumo': consumo, 'litros_producidos': litros,
-                    'litros_por_lote': prod['litros_por_lote'], 'factor': round(factor, 4)})
+                    'litros_por_lote': prod['litros_por_lote'], 'factor': round(factor, 4),
+                    'litros_formula': litros_formula,
+                    'formula_descuadrada': formula_descuadrada(prod, litros_formula)})
 
 FASES_LOTE = ['Control Calidad', 'Aprobado']
 FASES_ENVASADO = ['Envasado', 'Etiquetado', 'Almacenado']
@@ -2334,11 +2355,14 @@ def productos_lista():
             WHERE fi.producto_id = ?
         """, (p['id'],)).fetchall()
         producto_formulas[p['id']] = ingredientes
+    litros_formula = {p['id']: litros_de_formula(p['id'], db) for p in productos}
+    descuadradas = {p['id'] for p in productos if formula_descuadrada(p, litros_formula[p['id']])}
     mps = db.execute("SELECT * FROM materias_primas WHERE activo=1 ORDER BY nombre").fetchall()
     formula_grupos = db.execute("SELECT * FROM formula_grupos ORDER BY nombre").fetchall()
     db.close()
     return render_template('productos.html', productos=productos,
-                           producto_formulas=producto_formulas, mps=mps, formula_grupos=formula_grupos)
+                           producto_formulas=producto_formulas, mps=mps, formula_grupos=formula_grupos,
+                           litros_formula=litros_formula, descuadradas=descuadradas)
 
 @app.route('/productos/grupos/nuevo', methods=['POST'])
 @admin_required
@@ -2460,6 +2484,12 @@ def editar_producto(prod_id):
     ))
     db.commit()
     flash('Producto actualizado.', 'success')
+    prod = db.execute("SELECT * FROM productos WHERE id=?", (prod_id,)).fetchone()
+    litros_formula = litros_de_formula(prod_id, db)
+    if formula_descuadrada(prod, litros_formula):
+        flash(f'Ojo: la fórmula de {prod["nombre"]} suma unos {litros_formula} L, pero "Litros por lote" '
+              f'dice {prod["litros_por_lote"]} L. Al producir se descontaría de más: pon en "Litros por lote" '
+              f'los litros que rinde la fórmula.', 'warning')
     db.close()
     return redirect(url_for('productos_lista'))
 

@@ -55,6 +55,11 @@
         <i class="bi bi-diagram-2 me-1"></i>{{ formula_grupos|selectattr('id', 'equalto', p['formula_grupo_id'])|map(attribute='nombre')|first }}
       </span>
       {% endif %}
+      {% if p['id'] in descuadradas %}
+      <span class="badge bg-warning text-dark ms-1" title="La fórmula suma más litros de los que dice rendir el lote">
+        <i class="bi bi-exclamation-triangle-fill me-1"></i>Revisar Litros/Lote
+      </span>
+      {% endif %}
     </div>
     <button class="btn btn-sm btn-outline-light" data-bs-toggle="collapse"
             data-bs-target="#prod{{ p['id'] }}">
@@ -84,6 +89,14 @@
                 <input type="number" name="litros_por_lote" class="form-control form-control-sm" value="{{ p['litros_por_lote'] }}" step="0.001">
               </div>
             </div>
+            {% if litros_formula[p['id']] %}
+            <div class="small mb-2 {{ 'text-danger fw-semibold' if p['id'] in descuadradas else 'text-muted' }}">
+              La fórmula suma ≈ {{ litros_formula[p['id']] }} L.
+              {% if p['id'] in descuadradas %}
+              Litros/Lote debería ser lo que rinde la fórmula; si no, cada mezcla descuenta de más.
+              {% endif %}
+            </div>
+            {% endif %}
             <div class="row g-1 mb-2">
               <div class="col-6">
                 <label class="form-label small">Uds/Lote</label>

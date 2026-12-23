@@ -1543,6 +1543,27 @@ def _mig_v018_unificar_empaques_gamuza(db):
     db.commit()
 
 
+def _mig_v019_litros_lote_icon_white(db):
+    """
+    En producción Icon White quedó con 'Litros por lote' = 1, pero su fórmula suma 5 L
+    (4395 ml de agua + 500 ml de peróxido + aditivos): al mezclar 1 L se descontaba la
+    materia prima de 5 L. Solo corrige si se da exactamente ese caso (lote declarado de
+    menos de 4 L y fórmula entre 4,5 y 5,5 L); no toca lotes ya registrados.
+    """
+    a_ml = {'kg': 1000.0, 'g': 1.0, 'l': 1000.0, 'ml': 1.0}
+    for p in db.execute("SELECT id, nombre, litros_por_lote FROM productos").fetchall():
+        if 'icon' not in (p['nombre'] or '').lower():
+            continue
+        total_ml = sum((i['cantidad'] or 0) * a_ml[(i['unidad'] or '').strip().lower()]
+                       for i in db.execute("SELECT cantidad, unidad FROM formula_ingredientes WHERE producto_id=?",
+                                           (p['id'],)).fetchall()
+                       if (i['unidad'] or '').strip().lower() in a_ml)
+        if (p['litros_por_lote'] or 0) < 4 and 4500 <= total_ml <= 5500:
+            print(f"[v019] {p['nombre']}: litros por lote {p['litros_por_lote']} -> 5 (la fórmula suma {total_ml / 1000:.3f} L)")
+            db.execute("UPDATE productos SET litros_por_lote=5 WHERE id=?", (p['id'],))
+    db.commit()
+
+
 MIGRACIONES = [
     ('v001_datos_iniciales',  _mig_v001_datos_iniciales),
     ('v002_articulos_bodega', _mig_v002_articulos_bodega),
@@ -1559,6 +1580,7 @@ MIGRACIONES = [
     ('v016_conciliacion', _mig_v016_conciliacion),
     ('v017_desactivar_duplicados_gamuza', _mig_v017_desactivar_duplicados_gamuza),
     ('v018_unificar_empaques_gamuza', _mig_v018_unificar_empaques_gamuza),
+    ('v019_litros_lote_icon_white', _mig_v019_litros_lote_icon_white),
 ]
 
 # ─── Guardia de datos (corre en CADA arranque) ────────────────────────────────

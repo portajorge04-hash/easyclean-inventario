@@ -253,6 +253,12 @@ async function actualizarFormula() {
   hint.innerHTML = `<i class="bi bi-calculator me-1"></i>Vas a mezclar <strong>${data.litros_producidos} L</strong>. ` +
     `La fórmula está escrita para <strong>${data.litros_por_lote} L</strong>, así que cada insumo se descuenta al ` +
     `<strong>${pct}%</strong> de lo que dice la fórmula.`;
+  hint.className = 'alert py-2 small mb-3 ' + (data.formula_descuadrada ? 'alert-danger' : 'alert-info');
+  if (data.formula_descuadrada) {
+    hint.innerHTML += `<br><i class="bi bi-exclamation-triangle-fill me-1"></i><strong>Revisa el producto antes de registrar:</strong> ` +
+      `la fórmula suma unos ${data.litros_formula} L, pero el producto dice que rinde ${data.litros_por_lote} L. ` +
+      `Así se descontaría de más. Corrige "Litros por lote" en Productos.`;
+  }
   renderTablaMp();
 
   // Fórmula lateral: ajustada a los litros elegidos, con la receta base debajo como referencia
